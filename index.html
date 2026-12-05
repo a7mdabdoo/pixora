@@ -4313,8 +4313,29 @@ header.floating-nav .profile-avatar-btn {
 }
 
 .bi-danger-guard[hidden],
-.bi-report-badge[hidden] {
+.bi-report-badge[hidden],
+#biSheetBar[hidden] {
   display: none !important;
+}
+
+.cad-rail,
+.cad-viewport-card,
+.bi-tab-panel .card,
+#eng .two > *,
+#dat .two > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cad-toolbar,
+.bi-filter-bar,
+.bi-tabs-bar {
+  max-width: 100%;
+}
+
+.bi-filter-bar select,
+.bi-filter-bar input {
+  max-width: 100%;
 }
 
 .bi-report-badge {
@@ -10738,36 +10759,73 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
   updateUndoRedoBtns();
 
   /* ==========================================================================
-     8. Data Analyst Engine (Import, Stats, Charts, Clean CSV & Excel)
+     8. Data Analyst & BI Engine (Phase 4: Multi-Sheet Excel, PDF, Cleaning + Audit,
+        Deep Stats + Outliers + Correlation + Forecast, 9-Chart Chart.js, AlaSQL,
+        Formula XLSX + Readback Validator, Honest Power BI DAX & M, Version Diff)
      ========================================================================== */
   let dataSet = { headers: [], rows: [] };
+  const biState = {
+    raw: { headers: [], rows: [] },
+    sheets: {},          // { sheetName: rawRows[][] }
+    activeSheet: '',
+    auditLog: [],        // [{ ts, action, details, rowsBefore, rowsAfter, cellsChanged }]
+    versions: [],        // [{ id, label, ts, headers, rows }]
+    lastCleanPreview: null,
+    lastSqlRows: [],
+    pendingDangerSql: null,
+    chartInstance: null,
+    lastExcelCheck: null,
+    filters: { col: 0, val: '__all__', search: '', dateFrom: '', dateTo: '' }
+  };
 
   // Parse numerical string handling Arabic/Eastern numerals, currency, percentage & separators
   const parseNumVal = val => {
+    if (val === null || val === undefined) return NaN;
     let str = String(val)
-      .replace(/[٠-٩]/g, d => d.charCodeAt(0) - 1632)
+      .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 1632))
       .replace(/٫/g, '.')
       .replace(/٬/g, ',')
-      .replace(/[%$£€¥]/g, '')
+      .replace(/(?:EGP|SAR|USD|AED|EUR|ج\.م|ر\.س|د\.إ|[%$£€¥])/gi, '')
       .replace(/\s+/g, '')
       .trim();
-    if (/^-?\d+,\d{1,2}$/.test(str)) {
-      str = str.replace(',', '.');
-    } else {
-      str = str.replace(/,/g, '');
-    }
+    if (/^-?\d+,\d{1,2}$/.test(str)) str = str.replace(',', '.');
+    else str = str.replace(/,/g, '');
     return str !== '' && !isNaN(+str) ? +str : NaN;
   };
 
-  const getCol = idx => dataSet.rows.map(r => r[idx]);
-  const isColNumeric = idx => {
-    const colVals = getCol(idx).filter(v => v !== '');
-    return colVals.length > 0 && (colVals.filter(v => !isNaN(parseNumVal(v))).length / colVals.length >= 0.7);
+  const parseDateVal = val => {
+    const s = String(val || '').trim();
+    if (!s || s.length < 6 || /^\d+(\.\d+)?$/.test(s)) return null;
+    // ISO YYYY-MM-DD or YYYY/MM/DD or DD/MM/YYYY
+    let m = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})$/);
+    if (m) {
+      const d = new Date(+m[1], +m[2] - 1, +m[3]);
+      return isNaN(d.getTime()) ? null : `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
+    }
+    m = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/);
+    if (m) {
+      const d = new Date(+m[3], +m[2] - 1, +m[1]);
+      return isNaN(d.getTime()) ? null : `${m[3]}-${String(m[2]).padStart(2, '0')}-${String(m[1]).padStart(2, '0')}`;
+    }
+    return null;
   };
 
-  // Robust RFC 4180 compliant CSV / TSV parser
+  const roundNum = n => (isFinite(n) ? Math.round(n * 100) / 100 : 0);
+  const getCol = (idx, rows = dataSet.rows) => rows.map(r => r[idx]);
+  const isColNumeric = (idx, rows = dataSet.rows) => {
+    const colVals = getCol(idx, rows).filter(v => String(v ?? '').trim() !== '');
+    return colVals.length > 0 && (colVals.filter(v => !isNaN(parseNumVal(v))).length / colVals.length >= 0.7);
+  };
+  const isColDate = (idx, rows = dataSet.rows) => {
+    const colVals = getCol(idx, rows).filter(v => String(v ?? '').trim() !== '');
+    return colVals.length > 0 && (colVals.filter(v => parseDateVal(v) !== null).length / colVals.length >= 0.7);
+  };
+  const countDuplicates = (rows = dataSet.rows) => rows.length - new Set(rows.map(r => JSON.stringify(r))).size;
+
+  // Robust RFC 4180 CSV / TSV parser
   function parseCSV(text) {
-    const sample = text.slice(0, 2000);
+    const cleanText = String(text || '').replace(/^\ufeff/, '');
+    const sample = cleanText.slice(0, 2000);
     const countCommas = (sample.match(/,/g) || []).length;
     const countSemicolons = (sample.match(/;/g) || []).length;
     const countTabs = (sample.match(/\t/g) || []).length;
@@ -10775,141 +10833,1104 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
 
     const rows = [];
     let curRow = [], curCell = '', inQuote = false;
-
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
+    for (let i = 0; i < cleanText.length; i++) {
+      const ch = cleanText[i];
       if (inQuote) {
         if (ch === '"') {
-          if (text[i + 1] === '"') {
-            curCell += '"';
-            i++;
-          } else {
-            inQuote = false;
-          }
-        } else {
-          curCell += ch;
-        }
+          if (cleanText[i + 1] === '"') { curCell += '"'; i++; }
+          else inQuote = false;
+        } else curCell += ch;
       } else {
-        if (ch === '"') {
-          inQuote = true;
-        } else if (ch === delim) {
-          curRow.push(curCell);
-          curCell = '';
-        } else if (ch === '\n' || ch === '\r') {
-          if (ch === '\r' && text[i + 1] === '\n') i++;
+        if (ch === '"') inQuote = true;
+        else if (ch === delim) { curRow.push(curCell); curCell = ''; }
+        else if (ch === '\n' || ch === '\r') {
+          if (ch === '\r' && cleanText[i + 1] === '\n') i++;
           curRow.push(curCell);
           rows.push(curRow);
-          curRow = [];
-          curCell = '';
-        } else {
-          curCell += ch;
-        }
+          curRow = []; curCell = '';
+        } else curCell += ch;
       }
     }
-    if (curCell || curRow.length) {
-      curRow.push(curCell);
-      rows.push(curRow);
-    }
+    if (curCell || curRow.length) { curRow.push(curCell); rows.push(curRow); }
     return rows;
   }
 
-  function setDataSet(rawRows) {
-    const filtered = rawRows.filter(row => row.some(cell => String(cell).trim()));
-    if (filtered.length < 2) return showToast('لا توجد صفوف بيانات كافية');
-
-    dataSet.headers = filtered[0].map((h, i) => String(h).trim() || `عمود ${i + 1}`);
-    dataSet.rows = filtered.slice(1).map(row => dataSet.headers.map((_, i) => String(row[i] ?? '').trim()));
-    renderDataViews(true);
+  /* --------------------------------------------------------------------------
+     8.1 Deep Statistics, Outliers (IQR + Z-Score), Pearson Correlation & Forecast
+     -------------------------------------------------------------------------- */
+  function quantileSorted(sorted, q) {
+    if (!sorted.length) return NaN;
+    const pos = (sorted.length - 1) * q;
+    const base = Math.floor(pos);
+    const rest = pos - base;
+    return sorted[base + 1] !== undefined ? sorted[base] + rest * (sorted[base + 1] - sorted[base]) : sorted[base];
   }
 
-  function computeColStats(colIdx) {
-    const vals = getCol(colIdx);
-    const emptyCount = vals.filter(x => x === '').length;
-    const uniqueCount = new Set(vals.filter(x => x !== '')).size;
-    const res = { emptyCount, uniqueCount, isNumeric: false };
+  function computeColStats(colIdx, rows = dataSet.rows) {
+    const vals = getCol(colIdx, rows);
+    const nonEmpty = vals.filter(x => String(x ?? '').trim() !== '');
+    const emptyCount = vals.length - nonEmpty.length;
+    const uniqueCount = new Set(nonEmpty).size;
 
-    if (isColNumeric(colIdx)) {
-      const numbers = vals.map(parseNumVal).filter(x => !isNaN(x)).sort((a, b) => a - b);
+    // Mode (for both numeric & categorical)
+    const freq = new Map();
+    nonEmpty.forEach(v => { const k = String(v).trim(); freq.set(k, (freq.get(k) || 0) + 1); });
+    let modeVal = '—', modeFreq = 0;
+    freq.forEach((cnt, k) => { if (cnt > modeFreq) { modeFreq = cnt; modeVal = k; } });
+
+    const isDate = isColDate(colIdx, rows);
+    const res = {
+      emptyCount,
+      uniqueCount,
+      count: nonEmpty.length,
+      isNumeric: false,
+      isDate,
+      type: isDate ? 'date' : 'categorical',
+      mode: modeVal,
+      modeFreq,
+      outliers: [],
+      outlierCount: 0
+    };
+
+    if (!isDate && isColNumeric(colIdx, rows)) {
+      const indexedNums = rows.map((r, ri) => ({ ri, v: parseNumVal(r[colIdx]), raw: r[colIdx] })).filter(x => !isNaN(x.v));
+      const numbers = indexedNums.map(x => x.v).sort((a, b) => a - b);
+      if (!numbers.length) return res;
+      const n = numbers.length;
       const sum = numbers.reduce((a, b) => a + b, 0);
-      res.isNumeric = true;
-      res.sum = sum;
-      res.avg = sum / numbers.length;
-      res.med = numbers.length % 2 ? numbers[numbers.length >> 1] : (numbers[numbers.length / 2 - 1] + numbers[numbers.length / 2]) / 2;
-      res.min = numbers[0];
-      res.max = numbers[numbers.length - 1];
+      const avg = sum / n;
+      const med = quantileSorted(numbers, 0.5);
+      const q1 = quantileSorted(numbers, 0.25);
+      const q3 = quantileSorted(numbers, 0.75);
+      const iqr = q3 - q1;
+      const variance = n > 1 ? numbers.reduce((acc, v) => acc + (v - avg) ** 2, 0) / (n - 1) : 0;
+      const stdDev = Math.sqrt(variance);
+
+      // Numeric Mode
+      const numFreq = new Map();
+      numbers.forEach(v => numFreq.set(v, (numFreq.get(v) || 0) + 1));
+      let nMode = numbers[0], nModeCnt = 0;
+      numFreq.forEach((cnt, v) => { if (cnt > nModeCnt) { nModeCnt = cnt; nMode = v; } });
+
+      // Outliers via IQR (1.5x) OR Z-Score (|z| > 2.5)
+      const lowFence = q1 - 1.5 * iqr;
+      const highFence = q3 + 1.5 * iqr;
+      const labelCol = dataSet.headers.findIndex((_, j) => !isColNumeric(j, rows));
+      const outliers = [];
+      indexedNums.forEach(item => {
+        const z = stdDev > 1e-9 ? (item.v - avg) / stdDev : 0;
+        const isIqrOut = iqr > 1e-9 && (item.v < lowFence || item.v > highFence);
+        const isZOut = Math.abs(z) > 2.5;
+        if (isIqrOut || isZOut) {
+          outliers.push({
+            rowIdx: item.ri + 1,
+            label: labelCol >= 0 ? String(rows[item.ri][labelCol] || `صف ${item.ri + 1}`) : `صف ${item.ri + 1}`,
+            value: roundNum(item.v),
+            z: roundNum(z),
+            method: isIqrOut && isZOut ? 'IQR+Z' : (isIqrOut ? 'IQR' : 'Z-Score')
+          });
+        }
+      });
+
+      Object.assign(res, {
+        isNumeric: true,
+        type: 'numeric',
+        sum, avg, med,
+        mode: nModeCnt > 1 ? roundNum(nMode) : roundNum(med),
+        q1, q3, iqr, variance, stdDev,
+        min: numbers[0],
+        max: numbers[n - 1],
+        outliers,
+        outlierCount: outliers.length
+      });
     }
     return res;
   }
 
-  const roundNum = n => Math.round(n * 100) / 100;
-  const countDuplicates = () => dataSet.rows.length - new Set(dataSet.rows.map(r => JSON.stringify(r))).size;
+  function pearsonR(xs, ys) {
+    const pairs = [];
+    for (let i = 0; i < Math.min(xs.length, ys.length); i++) {
+      if (!isNaN(xs[i]) && !isNaN(ys[i])) pairs.push([xs[i], ys[i]]);
+    }
+    const n = pairs.length;
+    if (n < 3) return NaN;
+    const mx = pairs.reduce((s, p) => s + p[0], 0) / n;
+    const my = pairs.reduce((s, p) => s + p[1], 0) / n;
+    let num = 0, dx2 = 0, dy2 = 0;
+    for (const [x, y] of pairs) {
+      const dx = x - mx, dy = y - my;
+      num += dx * dy;
+      dx2 += dx * dx;
+      dy2 += dy * dy;
+    }
+    const denom = Math.sqrt(dx2 * dy2);
+    return denom < 1e-12 ? 0 : num / denom;
+  }
+
+  function computeCorrelationMatrix(rows = dataSet.rows) {
+    const numIndices = dataSet.headers.map((_, j) => j).filter(j => isColNumeric(j, rows));
+    const vectors = numIndices.map(j => rows.map(r => parseNumVal(r[j])));
+    const matrix = [];
+    let strongest = null;
+    for (let i = 0; i < numIndices.length; i++) {
+      const rowVals = [];
+      for (let k = 0; k < numIndices.length; k++) {
+        const r = i === k ? 1 : pearsonR(vectors[i], vectors[k]);
+        const rr = isNaN(r) ? 0 : roundNum(r);
+        rowVals.push(rr);
+        if (k > i && isFinite(r)) {
+          if (!strongest || Math.abs(r) > Math.abs(strongest.r)) {
+            strongest = { colA: dataSet.headers[numIndices[i]], colB: dataSet.headers[numIndices[k]], r: roundNum(r) };
+          }
+        }
+      }
+      matrix.push(rowVals);
+    }
+    return { numIndices, headers: numIndices.map(j => dataSet.headers[j]), matrix, strongest };
+  }
+
+  function computeLinearForecast(rows = dataSet.rows) {
+    const numIndices = dataSet.headers.map((_, j) => j).filter(j => isColNumeric(j, rows));
+    if (!numIndices.length || rows.length < 3) return null;
+    const targetIdx = numIndices[0];
+    const ys = rows.map(r => parseNumVal(r[targetIdx])).filter(v => !isNaN(v));
+    if (ys.length < 3) return null;
+    const n = ys.length;
+    const xs = ys.map((_, i) => i + 1);
+    const mx = xs.reduce((a, b) => a + b, 0) / n;
+    const my = ys.reduce((a, b) => a + b, 0) / n;
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 0; i < n; i++) {
+      sxy += (xs[i] - mx) * (ys[i] - my);
+      sxx += (xs[i] - mx) ** 2;
+      syy += (ys[i] - my) ** 2;
+    }
+    const slope = sxx > 0 ? sxy / sxx : 0;
+    const intercept = my - slope * mx;
+    const r2 = (sxx > 0 && syy > 0) ? (sxy * sxy) / (sxx * syy) : 0;
+    const forecasts = [1, 2, 3].map(step => ({
+      period: n + step,
+      predicted: roundNum(intercept + slope * (n + step))
+    }));
+    const pctChangePerStep = my !== 0 ? roundNum((slope / Math.abs(my)) * 100) : 0;
+    return {
+      column: dataSet.headers[targetIdx],
+      n,
+      slope: roundNum(slope),
+      intercept: roundNum(intercept),
+      r2: roundNum(r2),
+      direction: slope > 0.01 ? 'صاعد' : slope < -0.01 ? 'هابط' : 'مستقر',
+      pctChangePerStep,
+      forecasts
+    };
+  }
+
+  /* --------------------------------------------------------------------------
+     8.2 Cross-Filters, KPIs, 9-Type Chart.js Dashboard & Deterministic BI Insights
+     -------------------------------------------------------------------------- */
+  function getFilteredRows() {
+    if (!dataSet.rows.length) return [];
+    const f = biState.filters;
+    const dateColIdx = dataSet.headers.findIndex((_, j) => isColDate(j));
+    const search = (f.search || '').trim().toLowerCase();
+
+    return dataSet.rows.filter(r => {
+      if (f.val && f.val !== '__all__' && String(r[f.col] ?? '') !== f.val) return false;
+      if (search && !r.some(c => String(c ?? '').toLowerCase().includes(search))) return false;
+      if (dateColIdx >= 0 && (f.dateFrom || f.dateTo)) {
+        const iso = parseDateVal(r[dateColIdx]);
+        if (iso) {
+          if (f.dateFrom && iso < f.dateFrom) return false;
+          if (f.dateTo && iso > f.dateTo) return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function populateFilterControls() {
+    const colSel = $('#biFilterCol');
+    const valSel = $('#biFilterVal');
+    const dateFrom = $('#biFilterDateFrom');
+    const dateTo = $('#biFilterDateTo');
+    if (!colSel || !valSel || !dataSet.headers.length) return;
+
+    const catCols = dataSet.headers.map((h, j) => ({ h, j })).filter(x => !isColNumeric(x.j));
+    const defaultCol = catCols.length ? catCols[0].j : 0;
+    if (!colSel.options.length || colSel.dataset.hdrSig !== dataSet.headers.join('|')) {
+      colSel.innerHTML = dataSet.headers.map((h, j) => `<option value="${j}">${esc(h)}</option>`).join('');
+      colSel.value = String(defaultCol);
+      colSel.dataset.hdrSig = dataSet.headers.join('|');
+      biState.filters.col = defaultCol;
+      biState.filters.val = '__all__';
+    }
+
+    const activeCol = +colSel.value || 0;
+    biState.filters.col = activeCol;
+    const uniques = [...new Set(dataSet.rows.map(r => String(r[activeCol] ?? '')).filter(Boolean))].slice(0, 60);
+    const prevVal = biState.filters.val;
+    valSel.innerHTML = '<option value="__all__">كل القيم</option>' +
+      uniques.map(u => `<option value="${esc(u)}"${u === prevVal ? ' selected' : ''}>${esc(u)}</option>`).join('');
+
+    const hasDate = dataSet.headers.some((_, j) => isColDate(j));
+    if (dateFrom) dateFrom.hidden = !hasDate;
+    if (dateTo) dateTo.hidden = !hasDate;
+  }
+
+  function renderBiKpisAndInsights(filteredRows) {
+    const kpiGrid = $('#biKpiGrid');
+    const insBox = $('#biInsightsList');
+    const cntEl = $('#biFilterCount');
+    if (cntEl) cntEl.textContent = `عرض ${filteredRows.length} من أصل ${dataSet.rows.length} صف`;
+    if (!kpiGrid || !insBox) return;
+
+    if (!filteredRows.length) {
+      kpiGrid.innerHTML = '<div class="bi-kpi-card"><span class="bi-kpi-label">نتيجة التصفية</span><span class="bi-kpi-val">0 صف</span><span class="bi-kpi-sub">عدّل الفلاتر أو أعد الضبط</span></div>';
+      insBox.innerHTML = '<p class="mut" style="font-size:13px">لا توجد صفوف مطابقة للفلاتر الحالية.</p>';
+      return;
+    }
+
+    const allStats = dataSet.headers.map((h, j) => ({ header: h, j, ...computeColStats(j, filteredRows) }));
+    const numStats = allStats.filter(s => s.isNumeric);
+    const totalCells = filteredRows.length * dataSet.headers.length;
+    const totalEmpty = allStats.reduce((s, a) => s + a.emptyCount, 0);
+    const dupes = countDuplicates(filteredRows);
+    const qualityScore = Math.max(0, roundNum(100 - ((totalEmpty / Math.max(1, totalCells)) * 60) - ((dupes / Math.max(1, filteredRows.length)) * 40)));
+    const totalOutliers = numStats.reduce((s, a) => s + a.outlierCount, 0);
+    const primary = numStats[0] || null;
+    const forecast = computeLinearForecast(filteredRows);
+    const corr = computeCorrelationMatrix(filteredRows);
+
+    const kpis = [
+      { label: 'الصفوف النشطة', val: filteredRows.length.toLocaleString('en-US'), sub: `${dataSet.headers.length} عمود • مكرر: ${dupes}` },
+      { label: 'جودة البيانات (Quality)', val: `${qualityScore}%`, sub: `فراغات: ${totalEmpty} خلية` }
+    ];
+    if (primary) {
+      kpis.push({
+        label: `إجمالي ${primary.header}`,
+        val: roundNum(primary.sum).toLocaleString('en-US'),
+        sub: `المتوسط: ${roundNum(primary.avg)} | الوسيط: ${roundNum(primary.med)}`
+      });
+      kpis.push({
+        label: `الانحراف المعياري (${primary.header})`,
+        val: roundNum(primary.stdDev).toLocaleString('en-US'),
+        sub: `Q1: ${roundNum(primary.q1)} · Q3: ${roundNum(primary.q3)}`
+      });
+    }
+    kpis.push({
+      label: 'القيم الشاذة (Outliers)',
+      val: String(totalOutliers),
+      sub: forecast ? `الاتجاه: ${forecast.direction} (R²=${forecast.r2})` : 'IQR 1.5x + Z>2.5'
+    });
+
+    kpiGrid.innerHTML = kpis.map(k => `<div class="bi-kpi-card">
+      <span class="bi-kpi-label">${esc(k.label)}</span>
+      <span class="bi-kpi-val">${esc(k.val)}</span>
+      <span class="bi-kpi-sub">${esc(k.sub)}</span>
+    </div>`).join('');
+
+    // Build Deterministic BI Insights with Numeric Attribution
+    const insights = [];
+    if (primary) {
+      const catCol = allStats.find(s => !s.isNumeric && !s.isDate);
+      if (catCol) {
+        const grp = new Map();
+        filteredRows.forEach(r => {
+          const k = String(r[catCol.j] || '—');
+          const v = parseNumVal(r[primary.j]);
+          if (!isNaN(v)) grp.set(k, (grp.get(k) || 0) + v);
+        });
+        const sorted = [...grp.entries()].sort((a, b) => b[1] - a[1]);
+        if (sorted.length) {
+          const top = sorted[0], bot = sorted[sorted.length - 1];
+          const share = primary.sum ? roundNum((top[1] / primary.sum) * 100) : 0;
+          insights.push({ icon: 'ph-trophy', text: `أعلى أداء في «${primary.header}»: فئة «${top[0]}» بإجمالي ${roundNum(top[1]).toLocaleString('en-US')} (${share}% من الإجمالي)، بينما الأقل «${bot[0]}» بقيمة ${roundNum(bot[1]).toLocaleString('en-US')}.` });
+        }
+      }
+      if (primary.outlierCount) {
+        const firstOut = primary.outliers[0];
+        insights.push({ icon: 'ph-warning', text: `تم رصد ${primary.outlierCount} قيمة شاذة في «${primary.header}» عبر ${firstOut.method}: أبرزها «${firstOut.label}» بقيمة ${firstOut.value} (Z=${firstOut.z}) مقارنة بالمتوسط ${roundNum(primary.avg)}.` });
+      }
+    }
+    if (corr.strongest) {
+      const dir = corr.strongest.r >= 0 ? 'طردي' : 'عكسي';
+      const str = Math.abs(corr.strongest.r) >= 0.7 ? 'قوي' : Math.abs(corr.strongest.r) >= 0.4 ? 'متوسط' : 'ضعيف';
+      insights.push({ icon: 'ph-link', text: `أقوى ارتباط إحصائي: علاقة ${dir} ${str} بين «${corr.strongest.colA}» و«${corr.strongest.colB}» بمعامل بيرسون r = ${corr.strongest.r}.` });
+    }
+    if (forecast) {
+      insights.push({ icon: 'ph-trend-up', text: `الاتجاه الخطي لعمود «${forecast.column}» ${forecast.direction} بميل ${forecast.slope} لكل فترة (R² = ${forecast.r2})، والتوقع المحسوب للفترة القادمة (+1) هو ${forecast.forecasts[0].predicted.toLocaleString('en-US')}.` });
+    }
+    if (dupes > 0 || totalEmpty > 0) {
+      insights.push({ icon: 'ph-broom', text: `تنبيه جودة البيانات (${qualityScore}%): يوجد ${dupes} صف مكرر و${totalEmpty} خلية فارغة — راجع تبويب «التنظيف وAudit Log» لمعاينة التعديلات قبل تطبيقها.` });
+    } else {
+      insights.push({ icon: 'ph-check-circle', text: `جودة البيانات ممتازة (${qualityScore}%): لا توجد صفوف مكررة ولا خلايا فارغة في العرض النشط.` });
+    }
+
+    insBox.innerHTML = insights.map(it => `<div class="bi-insight-item"><i class="ph ${it.icon}" aria-hidden="true"></i><span>${esc(it.text)}</span></div>`).join('');
+  }
+
+  // Custom BoxPlot Whisker & Median Plugin for Chart.js
+  const pixoraBoxPlotPlugin = {
+    id: 'pixoraBoxPlot',
+    afterDatasetsDraw(chart) {
+      const boxes = chart.config?.options?.plugins?.pixoraBoxData;
+      if (!boxes || !boxes.length) return;
+      const { ctx, scales: { x, y } } = chart;
+      ctx.save();
+      ctx.strokeStyle = '#166534';
+      ctx.lineWidth = 2;
+      boxes.forEach((b, idx) => {
+        const cx = x.getPixelForValue(idx);
+        const yMin = y.getPixelForValue(b.min);
+        const yQ1 = y.getPixelForValue(b.q1);
+        const yMed = y.getPixelForValue(b.med);
+        const yQ3 = y.getPixelForValue(b.q3);
+        const yMax = y.getPixelForValue(b.max);
+        // Whiskers
+        ctx.beginPath();
+        ctx.moveTo(cx, yMin); ctx.lineTo(cx, yQ1);
+        ctx.moveTo(cx, yQ3);  ctx.lineTo(cx, yMax);
+        // Caps
+        ctx.moveTo(cx - 10, yMin); ctx.lineTo(cx + 10, yMin);
+        ctx.moveTo(cx - 10, yMax); ctx.lineTo(cx + 10, yMax);
+        ctx.stroke();
+        // Median line
+        ctx.strokeStyle = '#dc2626';
+        ctx.beginPath();
+        ctx.moveTo(cx - 16, yMed); ctx.lineTo(cx + 16, yMed);
+        ctx.stroke();
+        ctx.strokeStyle = '#166534';
+      });
+      ctx.restore();
+    }
+  };
+
+  function renderDataChart() {
+    const canvas = $('#dcv');
+    if (!canvas || !dataSet.headers.length || typeof Chart === 'undefined') return;
+    const filteredRows = getFilteredRows();
+    if (biState.chartInstance) {
+      biState.chartInstance.destroy();
+      biState.chartInstance = null;
+    }
+    if (!filteredRows.length) return;
+
+    const xColIdx = +($('#cx')?.value || 0);
+    const yColVal = $('#cy')?.value || 'n';
+    const yColIdx = yColVal === 'n' ? -1 : +yColVal;
+    const aggFn = $('#biAggFn')?.value || 'sum';
+    const chartType = $('#cty')?.value || 'bar';
+
+    const styles = getComputedStyle(document.documentElement);
+    const inkCol = styles.getPropertyValue('--ink').trim() || '#09090B';
+    const gridCol = styles.getPropertyValue('--ln').trim() || '#E4E4E7';
+    const PALETTE = ['#166534', '#2D8A61', '#2563EB', '#D97706', '#7C3AED', '#0D9488', '#E11D48', '#4F46E5', '#0284C7', '#CA8A04'];
+
+    const aggregateGroups = () => {
+      const map = new Map();
+      filteredRows.forEach(r => {
+        const key = String(r[xColIdx] || '—');
+        const v = yColIdx < 0 ? 1 : parseNumVal(r[yColIdx]);
+        if (yColIdx >= 0 && isNaN(v)) return;
+        if (!map.has(key)) map.set(key, []);
+        map.get(key).push(v);
+      });
+      return [...map.entries()].map(([k, arr]) => {
+        let val = arr.length;
+        if (aggFn === 'sum') val = arr.reduce((a, b) => a + b, 0);
+        else if (aggFn === 'avg') val = arr.reduce((a, b) => a + b, 0) / arr.length;
+        else if (aggFn === 'max') val = Math.max(...arr);
+        else if (aggFn === 'min') val = Math.min(...arr);
+        return [k, roundNum(val), arr];
+      });
+    };
+
+    let cfg = null;
+    const baseScales = {
+      x: { ticks: { color: inkCol }, grid: { color: gridCol } },
+      y: { ticks: { color: inkCol }, grid: { color: gridCol } }
+    };
+
+    if (chartType === 'scatter') {
+      const yIdx = yColIdx >= 0 ? yColIdx : dataSet.headers.findIndex((_, j) => isColNumeric(j, filteredRows));
+      const pts = filteredRows.map(r => ({ x: parseNumVal(r[xColIdx]), y: yIdx >= 0 ? parseNumVal(r[yIdx]) : NaN }))
+        .filter(p => !isNaN(p.x) && !isNaN(p.y));
+      cfg = {
+        type: 'scatter',
+        data: { datasets: [{ label: `${dataSet.headers[xColIdx]} vs ${dataSet.headers[yIdx] || ''}`, data: pts, backgroundColor: '#166534', pointRadius: 5 }] },
+        options: { responsive: true, maintainAspectRatio: false, scales: baseScales, plugins: { legend: { labels: { color: inkCol } } } }
+      };
+    } else if (chartType === 'histogram') {
+      const targetIdx = yColIdx >= 0 ? yColIdx : dataSet.headers.findIndex((_, j) => isColNumeric(j, filteredRows));
+      const vals = targetIdx >= 0 ? filteredRows.map(r => parseNumVal(r[targetIdx])).filter(v => !isNaN(v)) : [];
+      const minV = Math.min(...vals, 0), maxV = Math.max(...vals, 1);
+      const bins = Math.max(4, Math.min(12, Math.ceil(Math.log2(Math.max(2, vals.length)) + 1)));
+      const step = (maxV - minV) / bins || 1;
+      const counts = new Array(bins).fill(0);
+      vals.forEach(v => {
+        const bi = Math.min(bins - 1, Math.floor((v - minV) / step));
+        counts[bi]++;
+      });
+      const labels = counts.map((_, i) => `${roundNum(minV + i * step)}–${roundNum(minV + (i + 1) * step)}`);
+      cfg = {
+        type: 'bar',
+        data: { labels, datasets: [{ label: `توزيع التكرار (${dataSet.headers[targetIdx] || ''})`, data: counts, backgroundColor: 'rgba(22,101,52,0.78)', borderColor: '#166534', borderWidth: 1, barPercentage: 0.98, categoryPercentage: 0.98 }] },
+        options: { responsive: true, maintainAspectRatio: false, scales: baseScales, plugins: { legend: { labels: { color: inkCol } } } }
+      };
+    } else if (chartType === 'heatmap') {
+      const corr = computeCorrelationMatrix(filteredRows);
+      const pts = [];
+      const bgColors = [];
+      corr.matrix.forEach((row, yi) => {
+        row.forEach((rVal, xi) => {
+          pts.push({ x: xi, y: yi, r: 16, v: rVal });
+          const alpha = Math.min(0.92, Math.max(0.18, Math.abs(rVal)));
+          bgColors.push(rVal >= 0 ? `rgba(22,101,52,${alpha})` : `rgba(220,38,38,${alpha})`);
+        });
+      });
+      cfg = {
+        type: 'bubble',
+        data: { datasets: [{ label: 'خريطة الارتباط الحرارية (Pearson r)', data: pts, backgroundColor: bgColors, borderColor: inkCol, borderWidth: 1 }] },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            x: { min: -0.6, max: Math.max(0.6, corr.headers.length - 0.4), ticks: { stepSize: 1, color: inkCol, callback: v => corr.headers[v] || '' }, grid: { color: gridCol } },
+            y: { min: -0.6, max: Math.max(0.6, corr.headers.length - 0.4), ticks: { stepSize: 1, color: inkCol, callback: v => corr.headers[v] || '' }, grid: { color: gridCol } }
+          },
+          plugins: {
+            legend: { labels: { color: inkCol } },
+            tooltip: { callbacks: { label: ctx => `${corr.headers[ctx.raw.x]} × ${corr.headers[ctx.raw.y]}: r = ${ctx.raw.v}` } }
+          }
+        }
+      };
+    } else if (chartType === 'boxplot') {
+      const numCols = dataSet.headers.map((h, j) => ({ h, j })).filter(x => isColNumeric(x.j, filteredRows)).slice(0, 6);
+      const boxes = numCols.map(c => {
+        const st = computeColStats(c.j, filteredRows);
+        return { label: c.h, min: roundNum(st.min), q1: roundNum(st.q1), med: roundNum(st.med), q3: roundNum(st.q3), max: roundNum(st.max) };
+      });
+      cfg = {
+        type: 'bar',
+        plugins: [pixoraBoxPlotPlugin],
+        data: {
+          labels: boxes.map(b => b.label),
+          datasets: [{
+            label: 'النطاق الربيعي Q1–Q3 (مع الوسيط والأطراف)',
+            data: boxes.map(b => [b.q1, b.q3]),
+            backgroundColor: 'rgba(45,138,97,0.38)',
+            borderColor: '#166534',
+            borderWidth: 2,
+            barThickness: 32
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: baseScales,
+          plugins: {
+            pixoraBoxData: boxes,
+            legend: { labels: { color: inkCol } },
+            tooltip: {
+              callbacks: {
+                label: ctx => {
+                  const b = boxes[ctx.dataIndex];
+                  return `Min: ${b.min} | Q1: ${b.q1} | Median: ${b.med} | Q3: ${b.q3} | Max: ${b.max}`;
+                }
+              }
+            }
+          }
+        }
+      };
+    } else {
+      let items = aggregateGroups();
+      if (chartType !== 'line' && chartType !== 'area') items.sort((a, b) => b[1] - a[1]);
+      items = items.slice(0, 18);
+      const labels = items.map(it => it[0]);
+      const dataVals = items.map(it => it[1]);
+      const yLabel = yColIdx < 0 ? 'عدد الصفوف' : `${dataSet.headers[yColIdx]} (${aggFn.toUpperCase()})`;
+      const isPie = chartType === 'pie' || chartType === 'doughnut';
+      cfg = {
+        type: chartType === 'area' ? 'line' : chartType,
+        data: {
+          labels,
+          datasets: [{
+            label: yLabel,
+            data: dataVals,
+            backgroundColor: isPie ? labels.map((_, i) => PALETTE[i % PALETTE.length]) : (chartType === 'area' ? 'rgba(22,101,52,0.22)' : 'rgba(22,101,52,0.82)'),
+            borderColor: isPie ? '#ffffff' : '#166534',
+            borderWidth: 2,
+            fill: chartType === 'area',
+            tension: 0.28,
+            borderRadius: chartType === 'bar' ? 6 : 0
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: isPie ? {} : baseScales,
+          plugins: { legend: { labels: { color: inkCol } } }
+        }
+      };
+    }
+
+    cfg.options = { ...(cfg.options || {}), animation: { duration: 160 } };
+    biState.chartInstance = new Chart(canvas.getContext('2d'), cfg);
+  }
+
+  /* --------------------------------------------------------------------------
+     8.3 Transparent Cleaning Engine + Original vs Cleaned Diff + Audit Log
+     -------------------------------------------------------------------------- */
+  function computeCleaningPlan() {
+    const opts = {
+      dedup: !!$('#clnDedup')?.checked,
+      trim: !!$('#clnTrim')?.checked,
+      numNorm: !!$('#clnNumNorm')?.checked,
+      dates: !!$('#clnDates')?.checked,
+      fillNum: !!$('#clnFillNum')?.checked,
+      fillTxt: !!$('#clnFillTxt')?.checked
+    };
+    const origRows = dataSet.rows.map(r => [...r]);
+    let working = origRows.map(r => [...r]);
+    const cellChanges = [];
+
+    // Precompute column medians for numeric imputation
+    const colIsNum = dataSet.headers.map((_, j) => isColNumeric(j, working));
+    const colIsDate = dataSet.headers.map((_, j) => isColDate(j, working));
+    const colMedians = dataSet.headers.map((_, j) => colIsNum[j] ? roundNum(computeColStats(j, working).med) : '');
+
+    working.forEach((row, rIdx) => {
+      row.forEach((val, cIdx) => {
+        let next = String(val ?? '');
+        const before = next;
+        if (opts.trim) next = next.replace(/\s+/g, ' ').trim();
+        if (opts.numNorm && colIsNum[cIdx] && next !== '') {
+          const parsed = parseNumVal(next);
+          if (!isNaN(parsed)) next = String(roundNum(parsed));
+        }
+        if (opts.dates && colIsDate[cIdx] && next !== '') {
+          const iso = parseDateVal(next);
+          if (iso) next = iso;
+        }
+        if (next === '') {
+          if (opts.fillNum && colIsNum[cIdx] && colMedians[cIdx] !== '') next = String(colMedians[cIdx]);
+          else if (opts.fillTxt && !colIsNum[cIdx]) next = 'غير محدد';
+        }
+        if (next !== before) {
+          row[cIdx] = next;
+          cellChanges.push({ row: rIdx + 1, col: dataSet.headers[cIdx], before: before || '(فارغ)', after: next });
+        }
+      });
+    });
+
+    let dupRemoved = 0;
+    if (opts.dedup) {
+      const seen = new Set();
+      const deduped = [];
+      working.forEach(r => {
+        const k = JSON.stringify(r);
+        if (seen.has(k)) dupRemoved++;
+        else { seen.add(k); deduped.push(r); }
+      });
+      working = deduped;
+    }
+
+    return { opts, cleanedRows: working, cellChanges, dupRemoved, beforeCount: origRows.length, afterCount: working.length };
+  }
+
+  function renderCleaningDiff(plan) {
+    const box = $('#biDiffView');
+    if (!box) return;
+    if (!plan.cellChanges.length && !plan.dupRemoved) {
+      box.innerHTML = '<p class="mut" style="font-size:13px">البيانات نظيفة بالفعل وفق القواعد المختارة — لا توجد تغييرات مطلوبة.</p>';
+      return;
+    }
+    const sample = plan.cellChanges.slice(0, 35);
+    box.innerHTML = `
+      <p style="font-size:12.5px;margin-top:0"><strong>ملخص الفروقات:</strong> حذف <b>${plan.dupRemoved}</b> صف مكرر (${plan.beforeCount} ← ${plan.afterCount} صف) • تعديل <b>${plan.cellChanges.length}</b> خلية.</p>
+      ${sample.length ? `<div class="table-responsive"><table><thead><tr><th>الصف</th><th>العمود</th><th>الأصلي (Raw)</th><th>بعد التنظيف</th></tr></thead><tbody>
+        ${sample.map(c => `<tr><td>${c.row}</td><td>${esc(c.col)}</td><td><span class="bi-diff-old">${esc(c.before)}</span></td><td><span class="bi-diff-new">${esc(c.after)}</span></td></tr>`).join('')}
+      </tbody></table></div>` : ''}
+    `;
+  }
+
+  function renderAuditLog() {
+    const box = $('#biAuditLog');
+    if (!box) return;
+    if (!biState.auditLog.length) {
+      box.innerHTML = '<p class="mut" style="font-size:13px">لا توجد عمليات مسجلة بعد.</p>';
+      return;
+    }
+    box.innerHTML = biState.auditLog.slice().reverse().map(entry => `
+      <div class="bi-insight-item" style="margin-bottom:6px">
+        <i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i>
+        <div><strong>${esc(entry.action)}</strong> <span class="mut" style="font-size:11px">(${esc(entry.ts)})</span><br><span style="font-size:12px">${esc(entry.details)}</span></div>
+      </div>
+    `).join('');
+  }
+
+  /* --------------------------------------------------------------------------
+     8.4 Real In-Browser SQL Engine (AlaSQL) + Schema Generator + Danger Guard
+     -------------------------------------------------------------------------- */
+  function sanitizeSqlIdent(name, fallback = 'col') {
+    const cleaned = String(name || '').trim().replace(/[^\w\u0600-\u06FF]+/g, '_').replace(/^_+|_+$/g, '');
+    return cleaned || fallback;
+  }
+
+  function syncAlaSqlTable() {
+    if (typeof alasql === 'undefined' || !dataSet.headers.length) return;
+    try {
+      const colIsNum = dataSet.headers.map((_, j) => isColNumeric(j));
+      const records = dataSet.rows.map(r => {
+        const obj = {};
+        dataSet.headers.forEach((h, j) => {
+          const val = r[j];
+          const num = colIsNum[j] ? parseNumVal(val) : NaN;
+          obj[h] = !isNaN(num) ? num : val;
+        });
+        return obj;
+      });
+      alasql('DROP TABLE IF EXISTS dataset');
+      alasql('CREATE TABLE dataset');
+      alasql.tables.dataset.data = records;
+    } catch (err) {
+      console.warn('AlaSQL sync notice:', err);
+    }
+  }
+
+  function generateSqlSchema(dialect = $('#biSqlDialect')?.value || 'tsql') {
+    if (!dataSet.headers.length) return '-- حمّل بيانات أولاً لتوليد CREATE TABLE و INSERT تلقائياً';
+    const tbl = 'pixora_dataset';
+    const qId = id => dialect === 'tsql' ? `[${id}]` : dialect === 'mysql' ? `\`${id}\`` : `"${id}"`;
+    const cols = dataSet.headers.map((h, j) => {
+      const isNum = isColNumeric(j);
+      const isDt = isColDate(j);
+      let sqlType = dialect === 'tsql' ? 'NVARCHAR(255)' : 'VARCHAR(255)';
+      if (isDt) sqlType = 'DATE';
+      else if (isNum) {
+        const allInt = dataSet.rows.every(r => {
+          const v = parseNumVal(r[j]);
+          return isNaN(v) || Number.isInteger(v);
+        });
+        sqlType = allInt ? 'INT' : 'DECIMAL(18,2)';
+      }
+      return `  ${qId(h)} ${sqlType}`;
+    });
+    const ddl = `CREATE TABLE ${qId(tbl)} (\n${cols.join(',\n')}\n);`;
+    const sampleInserts = dataSet.rows.slice(0, 5).map(r => {
+      const vals = r.map((v, j) => {
+        if (isColNumeric(j) && !isNaN(parseNumVal(v))) return String(parseNumVal(v));
+        return `'${String(v ?? '').replace(/'/g, "''")}'`;
+      });
+      return `INSERT INTO ${qId(tbl)} (${dataSet.headers.map(qId).join(', ')}) VALUES (${vals.join(', ')});`;
+    });
+    return `-- Generated by PIXORA BI (${dialect.toUpperCase()})\n${ddl}\n\n-- Sample INSERT statements (${sampleInserts.length} of ${dataSet.rows.length} rows)\n${sampleInserts.join('\n')}`;
+  }
+
+  function executeSqlQuery(sqlText, bypassDangerGuard = false) {
+    const statusEl = $('#biSqlStatus');
+    const resEl = $('#biSqlResult');
+    const guardEl = $('#biSqlDangerGuard');
+    if (!dataSet.headers.length) return showToast('ارفع أو حمّل بيانات أولاً');
+    if (typeof alasql === 'undefined') return showToast('مكتبة AlaSQL غير محمّلة حالياً');
+
+    const trimmed = String(sqlText || '').trim();
+    if (!trimmed) return showToast('اكتب استعلام SQL أولاً');
+
+    const dangerMatch = trimmed.match(/\b(DROP|DELETE|TRUNCATE|ALTER|UPDATE)\b/i);
+    if (dangerMatch && !bypassDangerGuard) {
+      biState.pendingDangerSql = trimmed;
+      if ($('#biSqlDangerVerb')) $('#biSqlDangerVerb').textContent = dangerMatch[1].toUpperCase();
+      if (guardEl) guardEl.hidden = false;
+      if (statusEl) statusEl.textContent = `تم إيقاف التنفيذ مؤقتاً بواسطة حارس الأمان (${dangerMatch[1].toUpperCase()}) بانتظار تأكيدك الصريح.`;
+      return;
+    }
+
+    if (guardEl) guardEl.hidden = true;
+    biState.pendingDangerSql = null;
+
+    try {
+      const t0 = performance.now();
+      const result = alasql(trimmed);
+      const ms = (performance.now() - t0).toFixed(1);
+
+      if (Array.isArray(result)) {
+        biState.lastSqlRows = result;
+        if (statusEl) statusEl.textContent = `✓ تم التنفيذ بنجاح خلال ${ms} ms — النتيجة: ${result.length} صف.`;
+        if (!result.length) {
+          resEl.innerHTML = '<p class="mut" style="font-size:12px">الاستعلام نجح وأرجع 0 صف.</p>';
+          return;
+        }
+        const cols = Object.keys(result[0]);
+        resEl.innerHTML = `<div class="table-responsive"><table><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>
+          ${result.slice(0, 50).map(row => `<tr>${cols.map(c => `<td>${esc(row[c] ?? '')}</td>`).join('')}</tr>`).join('')}
+        </tbody></table></div>`;
+      } else {
+        // Mutation result (e.g., confirmed DELETE/UPDATE) — sync back to dataSet if dataset modified
+        if (alasql.tables.dataset?.data) {
+          const updated = alasql.tables.dataset.data.map(obj => dataSet.headers.map(h => String(obj[h] ?? '')));
+          dataSet.rows = updated;
+          biState.auditLog.push({ ts: formatTimeShort(nowIso()), action: 'تنفيذ SQL معدِّل (مؤكد)', details: `${trimmed.slice(0, 80)} → النتيجة: ${result}`, rowsBefore: 0, rowsAfter: updated.length, cellsChanged: 0 });
+          renderDataViews(true);
+        }
+        if (statusEl) statusEl.textContent = `✓ تم تنفيذ أمر SQL بنجاح خلال ${ms} ms (النتيجة: ${JSON.stringify(result)}).`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = '✗ خطأ في صياغة SQL: ' + (err.message || err);
+    }
+  }
+
+  /* --------------------------------------------------------------------------
+     8.5 Real DAX & Power Query M Generators + Multi-Sheet Formula XLSX + Readback
+     -------------------------------------------------------------------------- */
+  function generatePowerBiDax() {
+    if (!dataSet.headers.length) return '// حمّل بيانات لتوليد مقاييس DAX';
+    const numCols = dataSet.headers.filter((_, j) => isColNumeric(j));
+    const catCols = dataSet.headers.filter((_, j) => !isColNumeric(j) && !isColDate(j));
+    const tbl = 'PIXORA_Data';
+    const lines = [
+      `// PIXORA Auto-Generated Power BI DAX Measures`,
+      `Total Rows = COUNTROWS('${tbl}')`,
+      ``
+    ];
+    numCols.forEach(col => {
+      const safe = col.replace(/'/g, '');
+      lines.push(`Total ${safe} = SUM('${tbl}'[${col}])`);
+      lines.push(`Average ${safe} = AVERAGE('${tbl}'[${col}])`);
+      lines.push(`Median ${safe} = MEDIAN('${tbl}'[${col}])`);
+      lines.push(`StdDev ${safe} = STDEV.S('${tbl}'[${col}])`);
+      lines.push(``);
+    });
+    if (numCols.length >= 2) {
+      lines.push(`Primary vs Secondary Ratio % = DIVIDE([Total ${numCols[0]}], [Total ${numCols[1]}], 0)`);
+    }
+    if (catCols.length && numCols.length) {
+      lines.push(`Top ${catCols[0]} = TOPN(1, VALUES('${tbl}'[${catCols[0]}]), [Total ${numCols[0]}], DESC)`);
+    }
+    return lines.join('\n');
+  }
+
+  function generatePowerQueryM() {
+    if (!dataSet.headers.length) return '// حمّل بيانات لتوليد Power Query M';
+    const typeCols = dataSet.headers.map((h, j) => {
+      const mType = isColDate(j) ? 'type date' : isColNumeric(j) ? 'type number' : 'type text';
+      return `{"${h.replace(/"/g, '""')}", ${mType}}`;
+    });
+    return [
+      `// PIXORA Auto-Generated Power Query M Script for Power BI Desktop`,
+      `let`,
+      `    Source = Excel.Workbook(File.Contents("C:\\Path\\To\\pixora_analysis.xlsx"), null, true),`,
+      `    Data_Sheet = Source{[Item="Data",Kind="Sheet"]}[Data],`,
+      `    #"Promoted Headers" = Table.PromoteHeaders(Data_Sheet, [PromoteAllScalars=true]),`,
+      `    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers", {`,
+      `        ${typeCols.join(',\n        ')}`,
+      `    }),`,
+      `    #"Removed Duplicates" = Table.Distinct(#"Changed Type")`,
+      `in`,
+      `    #"Removed Duplicates"`
+    ].join('\n');
+  }
+
+  function exportFormattedExcelWorkbook(download = true) {
+    if (!dataSet.headers.length) return showToast('ارفع بيانات أولاً');
+    if (!window.XLSX) return showToast('مكتبة SheetJS غير محملة');
+
+    const totalRows = dataSet.rows.length + 1;
+    const wb = XLSX.utils.book_new();
+    const numCols = dataSet.headers.map((_, j) => j).filter(j => isColNumeric(j));
+
+    // Sheet 1: Data (typed numeric values + column widths + autofilter)
+    const dataAoa = [
+      dataSet.headers,
+      ...dataSet.rows.map(row => row.map((val, c) => numCols.includes(c) && !isNaN(parseNumVal(val)) ? parseNumVal(val) : val))
+    ];
+    const wsData = XLSX.utils.aoa_to_sheet(dataAoa);
+    wsData['!cols'] = dataSet.headers.map((h, j) => ({ wch: Math.max(14, h.length + 4, ...dataSet.rows.slice(0, 30).map(r => String(r[j] ?? '').length + 2)) }));
+    wsData['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: totalRows - 1, c: dataSet.headers.length - 1 } }) };
+    XLSX.utils.book_append_sheet(wb, wsData, 'Data');
+
+    // Sheet 2: Summary_Formulas (REAL Excel formulas + cached numeric values: SUM, AVERAGE, MEDIAN, MIN, MAX, STDEV.S, COUNTIF)
+    const summaryAoa = [
+      ['العمود', 'SUM', 'AVERAGE', 'MEDIAN', 'MIN', 'MAX', 'STDEV.S', 'COUNTIF (>0)'],
+      ...numCols.map(c => {
+        const colL = XLSX.utils.encode_col(c);
+        const rng = `Data!${colL}2:${colL}${totalRows}`;
+        const st = computeColStats(c);
+        const posCount = dataSet.rows.filter(r => parseNumVal(r[c]) > 0).length;
+        return [
+          dataSet.headers[c],
+          { t: 'n', v: roundNum(st.sum), f: `SUM(${rng})` },
+          { t: 'n', v: roundNum(st.avg), f: `AVERAGE(${rng})` },
+          { t: 'n', v: roundNum(st.med), f: `MEDIAN(${rng})` },
+          { t: 'n', v: roundNum(st.min), f: `MIN(${rng})` },
+          { t: 'n', v: roundNum(st.max), f: `MAX(${rng})` },
+          { t: 'n', v: roundNum(st.stdDev), f: `STDEV.S(${rng})` },
+          { t: 'n', v: posCount, f: `COUNTIF(${rng},">0")` }
+        ];
+      })
+    ];
+    const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+    wsSummary['!cols'] = [{ wch: 24 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 14 }];
+    XLSX.utils.book_append_sheet(wb, wsSummary, 'Summary_Formulas');
+
+    // Sheet 3: Cleaned_Audit
+    const auditAoa = [
+      ['الوقت', 'العملية', 'التفاصيل', 'صفوف قبل', 'صفوف بعد'],
+      ...(biState.auditLog.length
+        ? biState.auditLog.map(a => [a.ts, a.action, a.details, a.rowsBefore, a.rowsAfter])
+        : [[formatTimeShort(nowIso()), 'تصدير مباشر', 'لم تُجرَ تعديلات تنظيف بعد', dataSet.rows.length, dataSet.rows.length]])
+    ];
+    const wsAudit = XLSX.utils.aoa_to_sheet(auditAoa);
+    wsAudit['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 48 }, { wch: 12 }, { wch: 12 }];
+    XLSX.utils.book_append_sheet(wb, wsAudit, 'Cleaned_Audit');
+
+    // Sheet 4: Correlation
+    const corr = computeCorrelationMatrix();
+    const corrAoa = [['العمود', ...corr.headers], ...corr.headers.map((h, i) => [h, ...corr.matrix[i]])];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(corrAoa), 'Correlation');
+
+    const excelBytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+
+    // Programmatic Readback Verification
+    const verifyWb = XLSX.read(excelBytes, { type: 'array', cellFormula: true, sheetStubs: true });
+    const verifySum = verifyWb.Sheets['Summary_Formulas'];
+    let formulaCount = 0;
+    const formulaSamples = [];
+    Object.keys(verifySum || {}).forEach(addr => {
+      if (addr[0] !== '!' && verifySum[addr]?.f) {
+        formulaCount++;
+        if (formulaSamples.length < 4) formulaSamples.push(verifySum[addr].f);
+      }
+    });
+    biState.lastExcelCheck = {
+      ok: verifyWb.SheetNames.length === 4 && formulaCount > 0,
+      sheets: verifyWb.SheetNames,
+      formulaCount,
+      formulaSamples,
+      bytes: excelBytes.byteLength
+    };
+    const repEl = $('#biExcelReport');
+    if (repEl) {
+      repEl.hidden = false;
+      repEl.innerHTML = `<strong>✓ تم التحقق من ملف Excel برمجياً:</strong>` +
+        `<span>الأوراق (${biState.lastExcelCheck.sheets.length}): ${esc(biState.lastExcelCheck.sheets.join(', '))}</span>` +
+        `<span>معادلات حقيقية موثقة: <b>${formulaCount}</b> (${esc(formulaSamples.join(' | '))})</span>` +
+        `<span>الحجم: ${(excelBytes.byteLength / 1024).toFixed(1)} KB</span>`;
+    }
+
+    if (download) {
+      downloadFile('pixora_analysis.xlsx', excelBytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      showToast(`تم تصدير والتحقق من Excel بـ ${formulaCount} معادلة حقيقية`);
+    }
+    return biState.lastExcelCheck;
+  }
+
+  /* --------------------------------------------------------------------------
+     8.6 Dataset Version Snapshots & Diff Comparison
+     -------------------------------------------------------------------------- */
+  function saveDataSnapshot(label = null) {
+    if (!dataSet.headers.length) return;
+    const vNum = biState.versions.length + 1;
+    biState.versions.push({
+      id: `v${vNum}_${Date.now().toString(36)}`,
+      label: label || `نسخة v${vNum} (${dataSet.rows.length} صف)`,
+      ts: formatTimeShort(nowIso()),
+      headers: [...dataSet.headers],
+      rows: dataSet.rows.map(r => [...r])
+    });
+    if (biState.versions.length > 12) biState.versions.shift();
+    renderVersionSelectors();
+  }
+
+  function renderVersionSelectors() {
+    const selA = $('#biVerA'), selB = $('#biVerB');
+    if (!selA || !selB) return;
+    const opts = biState.versions.map((v, i) => `<option value="${i}">${esc(v.label)} · ${esc(v.ts)}</option>`).join('');
+    selA.innerHTML = opts;
+    selB.innerHTML = opts;
+    if (biState.versions.length >= 2) {
+      selA.value = '0';
+      selB.value = String(biState.versions.length - 1);
+    }
+  }
+
+  function compareDataVersions() {
+    const box = $('#biVersionDiff');
+    if (!box) return;
+    if (biState.versions.length < 2) {
+      box.innerHTML = '<p class="mut" style="font-size:12px">احفظ نسخة ثانية أولاً (بعد التنظيف أو تعديل خلية) لتفعيل المقارنة.</p>';
+      return;
+    }
+    const vA = biState.versions[+$('#biVerA').value || 0];
+    const vB = biState.versions[+$('#biVerB').value || biState.versions.length - 1];
+    const rowDelta = vB.rows.length - vA.rows.length;
+    const numIdx = vA.headers.findIndex((_, j) => isColNumeric(j, vA.rows));
+    let kpiRow = '';
+    if (numIdx >= 0) {
+      const sA = computeColStats(numIdx, vA.rows);
+      const sB = computeColStats(numIdx, vB.rows);
+      const dSum = roundNum((sB.sum || 0) - (sA.sum || 0));
+      const dAvg = roundNum((sB.avg || 0) - (sA.avg || 0));
+      kpiRow = `<tr><td>إجمالي ${esc(vA.headers[numIdx])}</td><td>${roundNum(sA.sum)}</td><td>${roundNum(sB.sum)}</td><td><b>${dSum >= 0 ? '+' : ''}${dSum}</b></td></tr>
+        <tr><td>متوسط ${esc(vA.headers[numIdx])}</td><td>${roundNum(sA.avg)}</td><td>${roundNum(sB.avg)}</td><td><b>${dAvg >= 0 ? '+' : ''}${dAvg}</b></td></tr>`;
+    }
+    box.innerHTML = `<div class="table-responsive"><table>
+      <thead><tr><th>المقياس</th><th>${esc(vA.label)}</th><th>${esc(vB.label)}</th><th>الفرق (Delta)</th></tr></thead>
+      <tbody>
+        <tr><td>عدد الصفوف</td><td>${vA.rows.length}</td><td>${vB.rows.length}</td><td><b>${rowDelta >= 0 ? '+' : ''}${rowDelta}</b></td></tr>
+        <tr><td>الصفوف المكررة</td><td>${countDuplicates(vA.rows)}</td><td>${countDuplicates(vB.rows)}</td><td><b>${countDuplicates(vB.rows) - countDuplicates(vA.rows)}</b></td></tr>
+        ${kpiRow}
+      </tbody>
+    </table></div>`;
+  }
+
+  /* --------------------------------------------------------------------------
+     8.7 Master Data Set Loader & View Synchronizer
+     -------------------------------------------------------------------------- */
+  function setDataSet(rawRows, sourceLabel = 'بيانات محمّلة') {
+    const filtered = (rawRows || []).filter(row => Array.isArray(row) && row.some(cell => String(cell ?? '').trim()));
+    if (filtered.length < 2) return showToast('لا توجد صفوف بيانات كافية (يلزم صف عناوين + صف بيانات واحد على الأقل)');
+
+    dataSet.headers = filtered[0].map((h, i) => String(h ?? '').trim() || `عمود ${i + 1}`);
+    dataSet.rows = filtered.slice(1).map(row => dataSet.headers.map((_, i) => String(row[i] ?? '').trim()));
+    biState.raw = { headers: [...dataSet.headers], rows: dataSet.rows.map(r => [...r]) };
+    biState.auditLog = [{ ts: formatTimeShort(nowIso()), action: 'تحميل البيانات الأصلية', details: `${sourceLabel}: ${dataSet.rows.length} صف × ${dataSet.headers.length} عمود`, rowsBefore: dataSet.rows.length, rowsAfter: dataSet.rows.length, cellsChanged: 0 }];
+    biState.versions = [];
+    biState.filters = { col: 0, val: '__all__', search: '', dateFrom: '', dateTo: '' };
+    if ($('#biFilterSearch')) $('#biFilterSearch').value = '';
+    saveDataSnapshot(`v1 — الأصلي (${dataSet.rows.length} صف)`);
+    renderDataViews(true);
+  }
 
   function renderDataViews(fullRebuild) {
+    if (!dataSet.headers.length) return;
+    populateFilterControls();
+    const filteredRows = getFilteredRows();
+
     if (fullRebuild) {
       const tableWrapper = $('#dt');
       if (tableWrapper) {
         tableWrapper.innerHTML = `
           <div class="table-responsive">
             <table>
-              <thead>
-                <tr>${dataSet.headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr>
-              </thead>
+              <thead><tr>${dataSet.headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>
               <tbody>
-                ${dataSet.rows.slice(0, 40).map((row, rIdx) => `
-                  <tr>
-                    ${row.map((cell, cIdx) => `
-                      <td contenteditable data-r="${rIdx}" data-c="${cIdx}">${esc(cell)}</td>
-                    `).join('')}
-                  </tr>
+                ${dataSet.rows.slice(0, 60).map((row, rIdx) => `
+                  <tr>${row.map((cell, cIdx) => `<td contenteditable data-r="${rIdx}" data-c="${cIdx}">${esc(cell)}</td>`).join('')}</tr>
                 `).join('')}
               </tbody>
             </table>
           </div>
-          ${dataSet.rows.length > 40 ? `<p class="mut" style="margin-top:8px">معروض أول 40 صفاً من أصل ${dataSet.rows.length} صف (التحليل والإحصائيات تشمل كامل البيانات).</p>` : ''}
+          ${dataSet.rows.length > 60 ? `<p class="mut" style="margin-top:8px;font-size:12px">معروض أول 60 صفاً من أصل ${dataSet.rows.length} صف (جميع الإحصاءات والـ SQL والتصدير تشمل كامل البيانات).</p>` : ''}
         `;
       }
 
-      const numCols = dataSet.headers.map((_, j) => j).filter(isColNumeric);
+      const numCols = dataSet.headers.map((_, j) => j).filter(j => isColNumeric(j));
       const firstCatCol = dataSet.headers.map((_, j) => j).find(j => !isColNumeric(j)) ?? 0;
-
-      $('#cx').innerHTML = dataSet.headers.map((h, j) => `<option value="${j}">${esc(h)}</option>`).join('');
-      $('#cx').value = firstCatCol;
-
-      $('#cy').innerHTML = '<option value="n">عدد الصفوف (تكرار)</option>' + numCols.map(j => `<option value="${j}">${esc(dataSet.headers[j])}</option>`).join('');
-      $('#cy').value = numCols.length ? numCols[0] : 'n';
-
-      const catDistinct = new Set(getCol(firstCatCol)).size;
-      $('#cty').value = numCols.length && catDistinct <= 5 && getCol(numCols[0]).every(v => parseNumVal(v) >= 0) ? 'pie' : (catDistinct > 12 && numCols.length > 1 && isColNumeric(firstCatCol) ? 'scatter' : 'bar');
+      if ($('#cx')) {
+        $('#cx').innerHTML = dataSet.headers.map((h, j) => `<option value="${j}">${esc(h)}</option>`).join('');
+        $('#cx').value = String(firstCatCol);
+      }
+      if ($('#cy')) {
+        $('#cy').innerHTML = '<option value="n">عدد الصفوف (COUNT)</option>' + numCols.map(j => `<option value="${j}">${esc(dataSet.headers[j])}</option>`).join('');
+        $('#cy').value = numCols.length ? String(numCols[0]) : 'n';
+      }
     }
 
-    // Stats Table
+    // 1. Deep Stats Table (#ds)
     const statsList = dataSet.headers.map((h, j) => ({ header: h, ...computeColStats(j) }));
-    $('#ds').innerHTML = `
-      <p style="font-weight:600">${dataSet.rows.length} صفاً • ${dataSet.headers.length} أعمدة • مكرر: ${countDuplicates()} • خانات فارغة: ${statsList.reduce((acc, s) => acc + s.emptyCount, 0)}</p>
-      <div class="table-responsive">
-        <table>
-          <thead>
-            <tr>${['العمود', 'فارغ', 'فريد', 'المجموع', 'المتوسط', 'الوسيط', 'الأدنى', 'الأعلى'].map(t => `<th>${t}</th>`).join('')}</tr>
-          </thead>
-          <tbody>
-            ${statsList.map(s => `
-              <tr>
+    if ($('#ds')) {
+      $('#ds').innerHTML = `
+        <p style="font-weight:600;margin-top:0">${dataSet.rows.length} صفاً • ${dataSet.headers.length} أعمدة • مكرر: ${countDuplicates()} • فارغ: ${statsList.reduce((acc, s) => acc + s.emptyCount, 0)}</p>
+        <div class="table-responsive">
+          <table>
+            <thead><tr>${['العمود', 'النوع', 'فارغ', 'فريد', 'المجموع', 'المتوسط', 'الوسيط', 'المنوال', 'الانحراف Std', 'التباين Var', 'Q1 / Q3', 'الأدنى', 'الأعلى', 'شاذة'].map(t => `<th>${t}</th>`).join('')}</tr></thead>
+            <tbody>
+              ${statsList.map(s => `<tr>
                 <td><b>${esc(s.header)}</b></td>
+                <td>${s.type === 'numeric' ? 'رقمي' : s.type === 'date' ? 'تاريخ' : 'فئوي'}</td>
                 <td>${s.emptyCount}</td>
                 <td>${s.uniqueCount}</td>
-                ${s.isNumeric ? [s.sum, s.avg, s.med, s.min, s.max].map(x => `<td>${roundNum(x)}</td>`).join('') : '<td colspan="5" class="mut">نصي / فئوي</td>'}
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-    `;
+                ${s.isNumeric
+                  ? `<td>${roundNum(s.sum)}</td><td>${roundNum(s.avg)}</td><td>${roundNum(s.med)}</td><td>${esc(s.mode)}</td><td>${roundNum(s.stdDev)}</td><td>${roundNum(s.variance)}</td><td>${roundNum(s.q1)} / ${roundNum(s.q3)}</td><td>${roundNum(s.min)}</td><td>${roundNum(s.max)}</td><td><b>${s.outlierCount}</b></td>`
+                  : `<td colspan="10" class="mut">المنوال الأكثر تكراراً: «${esc(s.mode)}» (${s.modeFreq}×)</td>`}
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    }
 
+    // 2. Correlation Matrix (#biCorrMatrix)
+    const corr = computeCorrelationMatrix();
+    if ($('#biCorrMatrix')) {
+      if (corr.headers.length < 2) {
+        $('#biCorrMatrix').innerHTML = '<p class="mut" style="font-size:13px">يلزم عمودان رقميان على الأقل لحساب مصفوفة الارتباط.</p>';
+      } else {
+        $('#biCorrMatrix').innerHTML = `<div class="table-responsive"><table>
+          <thead><tr><th>العمود</th>${corr.headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+          <tbody>${corr.headers.map((h, i) => `<tr><td><b>${esc(h)}</b></td>${corr.matrix[i].map(v => {
+            const bg = v > 0.5 ? 'rgba(22,101,52,0.16)' : v < -0.5 ? 'rgba(220,38,38,0.16)' : 'transparent';
+            return `<td class="bi-corr-cell" style="background:${bg}">${v.toFixed(2)}</td>`;
+          }).join('')}</tr>`).join('')}</tbody>
+        </table></div>`;
+      }
+    }
+
+    // 3. Linear Forecast (#biForecastBox)
+    const fc = computeLinearForecast();
+    if ($('#biForecastBox')) {
+      if (!fc) {
+        $('#biForecastBox').innerHTML = '<p class="mut" style="font-size:13px">يلزم 3 صفوف رقمية على الأقل لحساب الانحدار الخطي والتنبؤ.</p>';
+      } else {
+        $('#biForecastBox').innerHTML = `
+          <p style="margin-top:0;font-size:13px"><strong>العمود المحلَّل:</strong> ${esc(fc.column)} • <strong>الاتجاه:</strong> ${fc.direction} (ميل = <code>${fc.slope}</code> | معامل التحديد <code>R² = ${fc.r2}</code>)</p>
+          <div class="table-responsive"><table><thead><tr><th>الفترة المستقبلية</th><th>القيمة المتوقعة (OLS)</th></tr></thead><tbody>
+            ${fc.forecasts.map(f => `<tr><td>الفترة #${f.period}</td><td><b>${f.predicted.toLocaleString('en-US')}</b></td></tr>`).join('')}
+          </tbody></table></div>
+          <p class="mut" style="font-size:11.5px;margin-bottom:0">ملاحظة منهجية: التنبؤ الخطي (Ordinary Least Squares) محسوب رياضياً من تسلسل البيانات الحالي ويفترض استمرار نفس الاتجاه التاريخي.</p>
+        `;
+      }
+    }
+
+    // 4. Sync Dashboard, Charts, Audit, SQL, Schema, DAX & Power Query M
+    renderBiKpisAndInsights(filteredRows);
     renderDataChart();
+    renderAuditLog();
+    syncAlaSqlTable();
+    if ($('#biSchemaCode')) $('#biSchemaCode').textContent = generateSqlSchema();
+    if ($('#biDaxCode')) $('#biDaxCode').textContent = generatePowerBiDax();
+    if ($('#biMCode')) $('#biMCode').textContent = generatePowerQueryM();
+    renderVersionSelectors();
+
     if (typeof scheduleWorkspaceAutosave === 'function') scheduleWorkspaceAutosave('data');
   }
 
-  // Live Table Cell Editing
+  /* --------------------------------------------------------------------------
+     8.8 BI Studio UI Event Wiring
+     -------------------------------------------------------------------------- */
+  // 6 BI Studio Tabs
+  $$('.bi-tab-btn').forEach(btn => {
+    btn.onclick = () => {
+      const target = btn.dataset.biTab;
+      $$('.bi-tab-btn').forEach(b => {
+        const on = b.dataset.biTab === target;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-selected', String(on));
+      });
+      const map = {
+        dashboard: '#biTabDashboard',
+        cleaning: '#biTabCleaning',
+        stats: '#biTabStats',
+        sql: '#biTabSql',
+        powerbi: '#biTabPowerbi',
+        ai: '#biTabAi'
+      };
+      Object.entries(map).forEach(([k, sel]) => { if ($(sel)) $(sel).hidden = k !== target; });
+      if (target === 'dashboard') setTimeout(() => renderDataChart(), 40);
+    };
+  });
+
+  // Live Editable Table
   if ($('#dt')) {
     $('#dt').oninput = e => {
       const cell = e.target;
@@ -10917,160 +11938,206 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
         dataSet.rows[cell.dataset.r][cell.dataset.c] = cell.textContent.trim();
       }
     };
-    $('#dt').onfocusout = () => {
-      if (dataSet.headers.length) renderDataViews(false);
+    $('#dt').onfocusout = () => { if (dataSet.headers.length) renderDataViews(false); };
+  }
+
+  // Filters & Chart Controls
+  const onFilterChange = () => {
+    if (!dataSet.headers.length) return;
+    biState.filters.col = +($('#biFilterCol')?.value || 0);
+    biState.filters.val = $('#biFilterVal')?.value || '__all__';
+    biState.filters.search = $('#biFilterSearch')?.value || '';
+    biState.filters.dateFrom = $('#biFilterDateFrom')?.value || '';
+    biState.filters.dateTo = $('#biFilterDateTo')?.value || '';
+    const filtered = getFilteredRows();
+    renderBiKpisAndInsights(filtered);
+    renderDataChart();
+  };
+  if ($('#biFilterCol')) {
+    $('#biFilterCol').onchange = () => {
+      biState.filters.val = '__all__';
+      populateFilterControls();
+      onFilterChange();
+    };
+  }
+  ['#biFilterVal', '#biFilterDateFrom', '#biFilterDateTo'].forEach(sel => { if ($(sel)) $(sel).onchange = onFilterChange; });
+  if ($('#biFilterSearch')) $('#biFilterSearch').oninput = onFilterChange;
+  if ($('#biFilterResetBtn')) {
+    $('#biFilterResetBtn').onclick = () => {
+      biState.filters = { col: +($('#biFilterCol')?.value || 0), val: '__all__', search: '', dateFrom: '', dateTo: '' };
+      if ($('#biFilterVal')) $('#biFilterVal').value = '__all__';
+      if ($('#biFilterSearch')) $('#biFilterSearch').value = '';
+      if ($('#biFilterDateFrom')) $('#biFilterDateFrom').value = '';
+      if ($('#biFilterDateTo')) $('#biFilterDateTo').value = '';
+      onFilterChange();
+    };
+  }
+  ['#cx', '#cy', '#cty', '#biAggFn'].forEach(id => { if ($(id)) $(id).onchange = renderDataChart; });
+
+  if ($('#biExportChartPng')) {
+    $('#biExportChartPng').onclick = () => {
+      if (!biState.chartInstance) return showToast('حمّل بيانات أولاً لتصدير الرسم');
+      const a = document.createElement('a');
+      a.href = biState.chartInstance.toBase64Image('image/png', 1);
+      a.download = 'pixora_bi_chart.png';
+      a.click();
+      showToast('تم تحميل صورة الرسم البياني PNG');
     };
   }
 
-  // Retina HiDPI Canvas Chart Renderer
-  function renderDataChart() {
-    const canvas = $('#dcv');
-    if (!canvas || !dataSet.headers.length) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const cssWidth = Math.min(520, canvas.parentElement.clientWidth || 520);
-    const cssHeight = 300;
-
-    canvas.width = cssWidth * dpr;
-    canvas.height = cssHeight * dpr;
-    canvas.style.width = cssWidth + 'px';
-    canvas.style.height = cssHeight + 'px';
-
-    const ctx = canvas.getContext('2d');
-    ctx.resetTransform?.();
-    ctx.scale(dpr, dpr);
-
-    const W = cssWidth, H = cssHeight;
-    const computedStyles = getComputedStyle(document.documentElement);
-    const inkColor = computedStyles.getPropertyValue('--ink').trim() || '#111';
-    const mutColor = computedStyles.getPropertyValue('--mut').trim() || '#666';
-
-    ctx.clearRect(0, 0, W, H);
-
-    const xColIdx = +$('#cx').value;
-    const yColVal = $('#cy').value;
-    const yColIdx = yColVal === 'n' ? -1 : +yColVal;
-    const chartType = $('#cty').value;
-    const PALETTE = ['#0E622C', '#1CBE56', '#5CE78E', '#FFB703', '#2EC4B6', '#3A86FF', '#B8F5CE', '#e76f51', '#118ab2', '#8338ec', '#ef476f', '#264653'];
-
-    ctx.font = '12px sans-serif';
-    ctx.textAlign = 'center';
-
-    // 1. Scatter Plot
-    if (chartType === 'scatter') {
-      const points = dataSet.rows.map(r => [parseNumVal(r[xColIdx]), yColIdx < 0 ? NaN : parseNumVal(r[yColIdx])]).filter(p => !isNaN(p[0]) && !isNaN(p[1]));
-      if (!points.length) {
-        ctx.fillStyle = mutColor;
-        ctx.fillText('رسم النقاط يتطلب عمودين رقميين', W / 2, H / 2);
-        return;
-      }
-      const xVals = points.map(p => p[0]), yVals = points.map(p => p[1]);
-      const minX = Math.min(...xVals), maxX = Math.max(...xVals);
-      const minY = Math.min(...yVals), maxY = Math.max(...yVals);
-
-      ctx.fillStyle = PALETTE[0];
-      points.forEach(pt => {
-        const px = 40 + (pt[0] - minX) / (maxX - minX || 1) * (W - 70);
-        const py = H - 40 - (pt[1] - minY) / (maxY - minY || 1) * (H - 70);
-        ctx.beginPath();
-        ctx.arc(px, py, 4, 0, 2 * Math.PI);
-        ctx.fill();
+  // Cleaning Buttons
+  if ($('#biCleanPreviewBtn')) {
+    $('#biCleanPreviewBtn').onclick = () => {
+      if (!dataSet.headers.length) return showToast('حمّل بيانات أولاً');
+      biState.lastCleanPreview = computeCleaningPlan();
+      renderCleaningDiff(biState.lastCleanPreview);
+      showToast('تمت معاينة فروقات التنظيف بدون تعديل البيانات الأصلية');
+    };
+  }
+  if ($('#dc')) {
+    $('#dc').onclick = () => {
+      if (!dataSet.headers.length) return showToast('حمّل بيانات أولاً');
+      const plan = computeCleaningPlan();
+      renderCleaningDiff(plan);
+      dataSet.rows = plan.cleanedRows;
+      biState.auditLog.push({
+        ts: formatTimeShort(nowIso()),
+        action: 'تنظيف معتمد (Transparent Clean)',
+        details: `حذف ${plan.dupRemoved} مكرر • تعديل ${plan.cellChanges.length} خلية (${plan.beforeCount} ← ${plan.afterCount} صف)`,
+        rowsBefore: plan.beforeCount,
+        rowsAfter: plan.afterCount,
+        cellsChanged: plan.cellChanges.length
       });
-      ctx.fillStyle = mutColor;
-      ctx.fillText(`${roundNum(minX)} → ${roundNum(maxX)}`, W / 2, H - 12);
-      return;
-    }
-
-    // 2. Aggregate Data for Bar, Line, Pie
-    const aggregated = new Map();
-    dataSet.rows.forEach(r => {
-      const key = r[xColIdx] || '—';
-      const val = yColIdx < 0 ? 1 : parseNumVal(r[yColIdx]);
-      if (yColIdx >= 0 && isNaN(val)) return;
-      aggregated.set(key, (aggregated.get(key) || 0) + val);
-    });
-
-    let items = [...aggregated];
-    if (chartType !== 'line') items.sort((a, b) => b[1] - a[1]);
-    items = items.slice(0, 12);
-    if (!items.length) return;
-
-    // 3. Pie Chart
-    if (chartType === 'pie') {
-      const total = items.reduce((sum, item) => sum + Math.max(item[1], 0), 0) || 1;
-      let startAngle = -Math.PI / 2;
-      const pieCenter = Math.min(130, W / 3);
-
-      items.forEach((item, idx) => {
-        const sliceAngle = Math.max(item[1], 0) / total * Math.PI * 2;
-        ctx.beginPath();
-        ctx.moveTo(pieCenter, 150);
-        ctx.arc(pieCenter, 150, Math.min(100, pieCenter - 15), startAngle, startAngle + sliceAngle);
-        ctx.fillStyle = PALETTE[idx % PALETTE.length];
-        ctx.fill();
-        startAngle += sliceAngle;
-
-        // Legend
-        const legX = pieCenter * 2 + 10;
-        const legY = 25 + idx * 22;
-        if (legY < H - 10) {
-          ctx.fillRect(legX, legY, 12, 12);
-          ctx.fillStyle = inkColor;
-          ctx.textAlign = 'start';
-          ctx.fillText(`${String(item[0]).slice(0, 14)} (${Math.round(Math.max(item[1], 0) / total * 100)}%)`, legX + 16, legY + 10);
-          ctx.textAlign = 'center';
-        }
-      });
-      return;
-    }
-
-    // 4. Bar & Line Chart
-    const maxVal = Math.max(...items.map(a => a[1]), 0);
-    const minVal = Math.min(...items.map(a => a[1]), 0);
-    const slotW = (W - 60) / items.length;
-    const getY = v => H - 40 - (v - minVal) / (maxVal - minVal || 1) * (H - 80);
-
-    if (chartType === 'bar') {
-      items.forEach((item, idx) => {
-        ctx.fillStyle = PALETTE[idx % PALETTE.length];
-        const barX = 40 + idx * slotW + slotW * 0.15;
-        const barY = Math.min(getY(item[1]), getY(0));
-        const barH = Math.abs(getY(item[1]) - getY(0)) || 1;
-        ctx.fillRect(barX, barY, slotW * 0.7, barH);
-
-        ctx.fillStyle = inkColor;
-        ctx.fillText(roundNum(item[1]), 40 + idx * slotW + slotW / 2, barY - 5);
-      });
-    } else {
-      ctx.beginPath();
-      items.forEach((item, idx) => {
-        ctx[idx ? 'lineTo' : 'moveTo'](40 + idx * slotW + slotW / 2, getY(item[1]));
-      });
-      ctx.strokeStyle = PALETTE[0];
-      ctx.lineWidth = 3;
-      ctx.stroke();
-
-      items.forEach((item, idx) => {
-        ctx.beginPath();
-        ctx.arc(40 + idx * slotW + slotW / 2, getY(item[1]), 4, 0, 2 * Math.PI);
-        ctx.fillStyle = PALETTE[0];
-        ctx.fill();
-      });
-    }
-
-    ctx.fillStyle = mutColor;
-    items.forEach((item, idx) => {
-      ctx.fillText(String(item[0]).slice(0, 10), 40 + idx * slotW + slotW / 2, H - 20);
-    });
+      saveDataSnapshot(`v${biState.versions.length + 1} — بعد التنظيف (${plan.afterCount} صف)`);
+      renderDataViews(true);
+      showToast(`تم التنظيف: حذف ${plan.dupRemoved} مكرر وتوحيد ${plan.cellChanges.length} خلية`);
+    };
+  }
+  if ($('#biRestoreRawBtn')) {
+    $('#biRestoreRawBtn').onclick = () => {
+      if (!biState.raw.headers.length) return showToast('لا توجد نسخة أصلية محفوظة');
+      dataSet.headers = [...biState.raw.headers];
+      dataSet.rows = biState.raw.rows.map(r => [...r]);
+      biState.auditLog.push({ ts: formatTimeShort(nowIso()), action: 'استعادة النسخة الأصلية (Raw)', details: `استرجاع ${dataSet.rows.length} صف أصلي`, rowsBefore: dataSet.rows.length, rowsAfter: dataSet.rows.length, cellsChanged: 0 });
+      renderDataViews(true);
+      showToast('تمت استعادة النسخة الأصلية Raw بنجاح');
+    };
   }
 
-  ['#cx', '#cy', '#cty'].forEach(id => {
-    const el = $(id);
-    if (el) el.onchange = renderDataChart;
+  // SQL Controls
+  if ($('#biSqlDialect')) $('#biSqlDialect').onchange = () => { if ($('#biSchemaCode')) $('#biSchemaCode').textContent = generateSqlSchema(); };
+  if ($('#biSqlRunBtn')) $('#biSqlRunBtn').onclick = () => executeSqlQuery($('#biSqlInput')?.value || '', false);
+  if ($('#biSqlConfirmDangerBtn')) $('#biSqlConfirmDangerBtn').onclick = () => { if (biState.pendingDangerSql) executeSqlQuery(biState.pendingDangerSql, true); };
+  if ($('#biSqlCancelDangerBtn')) $('#biSqlCancelDangerBtn').onclick = () => { biState.pendingDangerSql = null; if ($('#biSqlDangerGuard')) $('#biSqlDangerGuard').hidden = true; showToast('تم إلغاء الاستعلام المدمّر وحماية بياناتك'); };
+  if ($('#biCopySchemaBtn')) $('#biCopySchemaBtn').onclick = () => copyText($('#biSchemaCode')?.textContent || '', 'تم نسخ مخطط SQL Schema');
+  if ($('#biDownloadSchemaBtn')) $('#biDownloadSchemaBtn').onclick = () => downloadFile('pixora_schema.sql', $('#biSchemaCode')?.textContent || '', 'text/sql;charset=utf-8');
+  if ($('#biSqlExportFileBtn')) $('#biSqlExportFileBtn').onclick = () => downloadFile('pixora_query.sql', $('#biSqlInput')?.value || '', 'text/sql;charset=utf-8');
+  if ($('#biSqlExportCsvBtn')) {
+    $('#biSqlExportCsvBtn').onclick = () => {
+      if (!biState.lastSqlRows.length) return showToast('نفّذ استعلام SELECT أولاً');
+      const cols = Object.keys(biState.lastSqlRows[0]);
+      const csv = [cols, ...biState.lastSqlRows.map(r => cols.map(c => `"${String(r[c] ?? '').replace(/"/g, '""')}"`))].map(r => r.join(',')).join('\r\n');
+      downloadFile('pixora_sql_result.csv', '\ufeff' + csv, 'text/csv;charset=utf-8');
+    };
+  }
+  $$('#biSqlQuickChips [data-sql-tpl]').forEach(btn => {
+    btn.onclick = () => {
+      if (!dataSet.headers.length) return showToast('حمّل بيانات أولاً');
+      const numCol = dataSet.headers.find((_, j) => isColNumeric(j)) || dataSet.headers[0];
+      const catCol = dataSet.headers.find((_, j) => !isColNumeric(j) && !isColDate(j)) || dataSet.headers[0];
+      const t = btn.dataset.sqlTpl;
+      let q = 'SELECT * FROM dataset LIMIT 20;';
+      if (t === 'group') q = `SELECT [${catCol}], COUNT(*) AS RowsCount, SUM([${numCol}]) AS TotalVal, AVG([${numCol}]) AS AvgVal\nFROM dataset\nGROUP BY [${catCol}]\nORDER BY TotalVal DESC;`;
+      else if (t === 'top') q = `SELECT * FROM dataset ORDER BY [${numCol}] DESC LIMIT 5;`;
+      else if (t === 'danger') q = `DELETE FROM dataset WHERE [${numCol}] < 0;`;
+      if ($('#biSqlInput')) $('#biSqlInput').value = q;
+      executeSqlQuery(q, false);
+    };
   });
-  window.addEventListener('resize', renderDataChart);
 
-  // File Upload Handlers (CSV, Excel, Images)
+  // Power BI DAX, M, Bundle & Honest Service Config
+  if ($('#biCopyDaxBtn')) $('#biCopyDaxBtn').onclick = () => copyText($('#biDaxCode')?.textContent || '', 'تم نسخ مقاييس DAX');
+  if ($('#biDlDaxBtn')) $('#biDlDaxBtn').onclick = () => downloadFile('pixora_measures.dax', $('#biDaxCode')?.textContent || '', 'text/plain;charset=utf-8');
+  if ($('#biCopyMCodeBtn')) $('#biCopyMCodeBtn').onclick = () => copyText($('#biMCode')?.textContent || '', 'تم نسخ كود Power Query M');
+  if ($('#biDlMCodeBtn')) $('#biDlMCodeBtn').onclick = () => downloadFile('pixora_powerquery.pq', $('#biMCode')?.textContent || '', 'text/plain;charset=utf-8');
+  if ($('#biPbiBundleBtn')) {
+    $('#biPbiBundleBtn').onclick = () => {
+      if (!dataSet.headers.length) return showToast('حمّل بيانات أولاً');
+      exportFormattedExcelWorkbook(true);
+      downloadFile('pixora_measures.dax', generatePowerBiDax(), 'text/plain;charset=utf-8');
+      downloadFile('pixora_powerquery.pq', generatePowerQueryM(), 'text/plain;charset=utf-8');
+      showToast('تم تصدير حزمة Power BI Desktop (XLSX + DAX + Power Query M)');
+    };
+  }
+  if ($('#biSavePbiCfgBtn')) {
+    $('#biSavePbiCfgBtn').onclick = () => {
+      const cfg = {
+        tenantId: ($('#pbiTenantId')?.value || '').trim(),
+        clientId: ($('#pbiClientId')?.value || '').trim(),
+        workspaceId: ($('#pbiWorkspaceId')?.value || '').trim(),
+        datasetName: ($('#pbiDatasetName')?.value || '').trim()
+      };
+      localStorage.setItem('pixora_pbi_cfg', JSON.stringify(cfg));
+      if ($('#biPbiMsg')) $('#biPbiMsg').textContent = 'تم حفظ بيانات إعداد Power BI محلياً في المتصفح (النشر الفعلي يتطلب MSAL OAuth عبر خادم/ترخيص Fabric).';
+      showToast('تم حفظ إعدادات Power BI محلياً');
+    };
+  }
+  if ($('#biTestPbiBtn')) {
+    $('#biTestPbiBtn').onclick = () => {
+      const t = ($('#pbiTenantId')?.value || '').trim();
+      const c = ($('#pbiClientId')?.value || '').trim();
+      const w = ($('#pbiWorkspaceId')?.value || '').trim();
+      const guidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const msg = $('#biPbiMsg');
+      if (!guidRe.test(t) || !guidRe.test(c) || !guidRe.test(w)) {
+        if (msg) msg.textContent = 'غير جاهز للاتصال: يلزم إدخال GUID صحيح لكل من Tenant ID وClient ID وWorkspace ID من بوابة Azure AD مع صلاحية Dataset.ReadWrite.All، ثم المصادقة عبر MSAL OAuth.';
+      } else {
+        if (msg) msg.textContent = 'صيغة المعرّفات صحيحة. لإتمام النشر الفعلي إلى Power BI REST API يلزم تسجيل Redirect URI في Azure AD وتسجيل الدخول بحساب Power BI Pro / Fabric (لا يوجد اتصال وهمي).';
+      }
+    };
+  }
+
+  // Version Diff Buttons
+  if ($('#biSaveSnapshotBtn')) {
+    $('#biSaveSnapshotBtn').onclick = () => {
+      if (!dataSet.headers.length) return showToast('حمّل بيانات أولاً');
+      saveDataSnapshot();
+      showToast(`تم حفظ لقطة النسخة v${biState.versions.length}`);
+    };
+  }
+  if ($('#biCompareVerBtn')) $('#biCompareVerBtn').onclick = compareDataVersions;
+
+  // Multi-Format File Upload (Multi-Sheet Excel, CSV/TSV, PDF Table Extraction via PDF.js, Image OCR)
+  async function extractTableFromPdf(file) {
+    if (typeof pdfjsLib === 'undefined') throw new Error('مكتبة PDF.js غير محمّلة');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    const buf = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const allRows = [];
+    const maxPages = Math.min(pdf.numPages, 5);
+    for (let p = 1; p <= maxPages; p++) {
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+      const rowBuckets = [];
+      tc.items.forEach(item => {
+        const txt = String(item.str || '').trim();
+        if (!txt) return;
+        const y = Math.round(item.transform[5] / 4) * 4;
+        const x = item.transform[4];
+        let bucket = rowBuckets.find(b => Math.abs(b.y - y) <= 5);
+        if (!bucket) { bucket = { y, cells: [] }; rowBuckets.push(bucket); }
+        bucket.cells.push({ x, txt });
+      });
+      rowBuckets.sort((a, b) => b.y - a.y);
+      rowBuckets.forEach(b => {
+        b.cells.sort((a, c) => a.x - c.x);
+        const cells = b.cells.map(c => c.txt);
+        if (cells.length >= 2) allRows.push(cells);
+      });
+    }
+    return allRows;
+  }
+
   const dfInput = $('#df');
   if (dfInput) {
     dfInput.onchange = async e => {
@@ -11078,30 +12145,56 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
       if (!file) return;
       const lowerName = file.name.toLowerCase();
       const statusEl = $('#dm');
+      if ($('#biDropLabel')) $('#biDropLabel').textContent = `${file.name} (${(file.size / 1024).toFixed(0)} KB)`;
+      if (typeof storeUploadedFile === 'function') storeUploadedFile(file, 'dat').catch(() => {});
 
       try {
         if (file.type.startsWith('image/')) {
           statusEl.hidden = false;
-          statusEl.textContent = 'جاري استخراج الجدول من الصورة بالذكاء الاصطناعي...';
+          statusEl.textContent = 'جاري استخراج الجدول من الصورة عبر Vision AI...';
           const aiRes = await callSmartAI('Extract the table in this image. Return JSON only: {"rows":[[cells...]]} with header in first row.', [file], 'data_ocr');
-          setDataSet(aiRes.rows || []);
-          statusEl.textContent = 'تم استخراج الجدول بنجاح. راجع البيانات وصحّح أي خانة قبل الاعتماد.';
+          if (aiRes?._local) {
+            statusEl.textContent = 'استخراج الجداول من الصور يتطلب مزوّد Vision AI متصل من «⚙ إعدادات AI». يمكنك رفع CSV أو Excel أو PDF نصي مباشرة بدون مفتاح.';
+            return;
+          }
+          setDataSet(aiRes.rows || [], `صورة (${file.name})`);
+          statusEl.textContent = `تم استخراج الجدول من ${file.name}. راجع الخلايا قبل الاعتماد.`;
+        } else if (/\.pdf$/.test(lowerName)) {
+          statusEl.hidden = false;
+          statusEl.textContent = 'جاري استخراج الجداول من ملف PDF عبر PDF.js...';
+          const pdfRows = await extractTableFromPdf(file);
+          if (pdfRows.length < 2) {
+            statusEl.textContent = 'لم يتم العثور على جدول نصي واضح داخل PDF (إذا كان ملفاً مصوراً، ارفعه كصورة عبر Vision AI).';
+            return;
+          }
+          setDataSet(pdfRows, `PDF (${file.name})`);
+          statusEl.textContent = `تم استخراج ${pdfRows.length - 1} صف من ملف PDF بنجاح.`;
         } else if (/\.xlsx?$/.test(lowerName)) {
           if (!window.XLSX) return showToast('مكتبة Excel غير متوفرة');
           const buffer = await file.arrayBuffer();
-          const wb = XLSX.read(buffer);
-          const firstSheet = wb.Sheets[wb.SheetNames[0]];
-          const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, raw: false, defval: '' });
-          setDataSet(rows);
+          const wb = XLSX.read(buffer, { type: 'array' });
+          biState.sheets = {};
+          wb.SheetNames.forEach(sn => {
+            biState.sheets[sn] = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: false, defval: '' });
+          });
+          biState.activeSheet = wb.SheetNames[0];
+          const sheetBar = $('#biSheetBar'), sheetSel = $('#biSheetSelect'), sheetMeta = $('#biSheetMeta');
+          if (sheetBar && sheetSel) {
+            sheetBar.hidden = wb.SheetNames.length <= 1;
+            sheetSel.innerHTML = wb.SheetNames.map(sn => `<option value="${esc(sn)}">${esc(sn)} (${Math.max(0, biState.sheets[sn].length - 1)} صف)</option>`).join('');
+            if (sheetMeta) sheetMeta.textContent = `${wb.SheetNames.length} ورقة عمل`;
+          }
+          setDataSet(biState.sheets[biState.activeSheet], `${file.name} [${biState.activeSheet}]`);
           statusEl.hidden = false;
-          statusEl.textContent = `تم تحميل ${file.name} بنجاح.`;
+          statusEl.textContent = `تم تحميل ${file.name} (${wb.SheetNames.length} ورقة).`;
         } else if (/\.(csv|tsv|txt)$/.test(lowerName)) {
+          if ($('#biSheetBar')) $('#biSheetBar').hidden = true;
           const text = await file.text();
-          setDataSet(parseCSV(text));
+          setDataSet(parseCSV(text), file.name);
           statusEl.hidden = false;
-          statusEl.textContent = `تم تحميل ${file.name} بنجاح.`;
+          statusEl.textContent = `تم تحميل ${file.name} بنجاح (${dataSet.rows.length} صف).`;
         } else {
-          showToast('يرجى اختيار ملف CSV أو Excel أو صورة');
+          showToast('يرجى اختيار ملف Excel أو CSV أو TSV أو PDF أو صورة');
         }
       } catch (err) {
         statusEl.hidden = false;
@@ -11110,81 +12203,54 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
     };
   }
 
+  if ($('#biSheetSelect')) {
+    $('#biSheetSelect').onchange = e => {
+      const sn = e.target.value;
+      if (biState.sheets[sn]) {
+        biState.activeSheet = sn;
+        setDataSet(biState.sheets[sn], `ورقة Excel [${sn}]`);
+        showToast(`تم التبديل إلى الورقة: ${sn}`);
+      }
+    };
+  }
+
   if ($('#dg')) {
     $('#dg').onclick = () => {
-      const pasteText = $('#dp').value;
-      if (pasteText.trim()) setDataSet(parseCSV(pasteText));
+      const pasteText = $('#dp')?.value || '';
+      if (pasteText.trim()) setDataSet(parseCSV(pasteText), 'لصق مباشر');
       else if (!dataSet.headers.length) showToast('الصق بيانات أو ارفع ملفاً أولاً');
     };
   }
 
-  if ($('#dc')) {
-    $('#dc').onclick = () => {
-      if (!dataSet.headers.length) return;
-      const beforeCount = dataSet.rows.length;
-      const seen = new Set();
-      dataSet.rows = dataSet.rows.filter(r => {
-        const key = JSON.stringify(r);
-        return seen.has(key) ? false : (seen.add(key), true);
-      });
-      const removed = beforeCount - dataSet.rows.length;
-      renderDataViews(true);
-      showToast(`تم إزالة ${removed} صف مكرر بنجاح`);
-    };
-  }
-
-  // Export Clean CSV
+  // Export Clean CSV (with Formula Injection protection)
   if ($('#dv')) {
     $('#dv').onclick = () => {
       if (!dataSet.headers.length) return showToast('ارفع بيانات أولاً');
       const sanitizeCell = val => {
-        let str = String(val);
-        // Formula injection protection for Excel
+        let str = String(val ?? '');
         if (/^[=+\-@\t\r]/.test(str) && isNaN(+str)) str = "'" + str;
         if (/[",\n\r;]/.test(str)) str = '"' + str.replace(/"/g, '""') + '"';
         return str;
       };
       const csvBody = [dataSet.headers, ...dataSet.rows].map(row => row.map(sanitizeCell).join(',')).join('\r\n');
-      downloadFile('data_clean.csv', '\ufeff' + csvBody, 'text/csv;charset=utf-8');
+      downloadFile('pixora_data_clean.csv', '\ufeff' + csvBody, 'text/csv;charset=utf-8');
+      showToast('تم تصدير ملف CSV النظيف بنجاح');
     };
   }
 
-  // Export Multi-sheet Excel Workbook with Formulas
-  if ($('#dx')) {
-    $('#dx').onclick = () => {
-      if (!dataSet.headers.length) return showToast('ارفع بيانات أولاً');
-      if (!window.XLSX) return showToast('مكتبة Excel غير محملة');
+  // Export Formatted Multi-Sheet Excel with Real Formulas
+  if ($('#dx')) $('#dx').onclick = () => exportFormattedExcelWorkbook(true);
 
-      const totalRows = dataSet.rows.length + 1;
-      const wb = XLSX.utils.book_new();
-      const numColIndices = dataSet.headers.map((_, j) => j).filter(isColNumeric);
-
-      const dataAoa = [
-        dataSet.headers,
-        ...dataSet.rows.map(row => row.map((val, colIdx) => numColIndices.includes(colIdx) && !isNaN(parseNumVal(val)) ? parseNumVal(val) : val))
-      ];
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(dataAoa), 'Data');
-
-      const summaryAoa = [
-        ['العمود', 'المجموع', 'المتوسط', 'الأدنى', 'الأعلى'],
-        ...numColIndices.map(colIdx => {
-          const colLetter = XLSX.utils.encode_col(colIdx);
-          const range = `Data!${colLetter}2:${colLetter}${totalRows}`;
-          return [
-            dataSet.headers[colIdx],
-            { t: 'n', f: `SUM(${range})` },
-            { t: 'n', f: `AVERAGE(${range})` },
-            { t: 'n', f: `MIN(${range})` },
-            { t: 'n', f: `MAX(${range})` }
-          ];
-        })
-      ];
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryAoa), 'Summary');
-
-      const excelBytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
-      downloadFile('analysis.xlsx', excelBytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    };
-  }
+  // Restore saved Power BI config if any
+  try {
+    const savedPbi = JSON.parse(localStorage.getItem('pixora_pbi_cfg') || 'null');
+    if (savedPbi) {
+      if ($('#pbiTenantId')) $('#pbiTenantId').value = savedPbi.tenantId || '';
+      if ($('#pbiClientId')) $('#pbiClientId').value = savedPbi.clientId || '';
+      if ($('#pbiWorkspaceId')) $('#pbiWorkspaceId').value = savedPbi.workspaceId || '';
+      if ($('#pbiDatasetName')) $('#pbiDatasetName').value = savedPbi.datasetName || '';
+    }
+  } catch (_) {}
 
   /* ==========================================================================
      9. Phase 1 Core Architecture:
@@ -11967,8 +13033,12 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
         hBtn.title = detail || label;
       }
       if (hTxt) {
-        const shortMap = { connected: 'متصل', local: 'محلي', warn: 'محلي', error: 'غير متصل' };
-        hTxt.textContent = shortMap[status] || 'محلي';
+        const isEn = document.documentElement.lang === 'en';
+        const shortMap = isEn
+          ? { connected: 'Live', local: 'Local', warn: 'Local', error: 'Offline' }
+          : { connected: 'متصل', local: 'محلي', warn: 'محلي', error: 'غير متصل' };
+        hTxt.textContent = shortMap[status] || (isEn ? 'Local' : 'محلي');
+        hTxt.dataset.aiState = status;
       }
 
       const fPill = $('#footerAiStatusPill');
@@ -12638,7 +13708,15 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
       });
       if ($('#cadSaveTimestamp')) $('#cadSaveTimestamp').textContent = `• آخر حفظ تلقائي: ${stamp}`;
     } else if (kind === 'data' && dataSet.headers.length) {
-      await StorageEngine.setMeta('draft_data', { headers: dataSet.headers, rows: dataSet.rows, projectId: activeProjectIds.data, savedAt: nowIso() });
+      await StorageEngine.setMeta('draft_data', {
+        headers: dataSet.headers,
+        rows: dataSet.rows,
+        raw: biState.raw,
+        auditLog: biState.auditLog,
+        versions: biState.versions.slice(-6),
+        projectId: activeProjectIds.data,
+        savedAt: nowIso()
+      });
       if ($('#dataSaveTimestamp')) $('#dataSaveTimestamp').textContent = `• آخر حفظ تلقائي: ${stamp}`;
     } else if (kind === 'review') {
       await StorageEngine.setMeta('draft_review', {
@@ -12664,6 +13742,9 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
       if (dataDraft && Array.isArray(dataDraft.headers) && dataDraft.headers.length && Array.isArray(dataDraft.rows)) {
         dataSet.headers = dataDraft.headers;
         dataSet.rows = dataDraft.rows;
+        biState.raw = dataDraft.raw?.headers?.length ? dataDraft.raw : { headers: [...dataSet.headers], rows: dataSet.rows.map(r => [...r]) };
+        biState.auditLog = Array.isArray(dataDraft.auditLog) ? dataDraft.auditLog : [];
+        biState.versions = Array.isArray(dataDraft.versions) ? dataDraft.versions : [];
         activeProjectIds.data = dataDraft.projectId || null;
         renderDataViews(true);
         if ($('#dataSaveTimestamp') && dataDraft.savedAt) $('#dataSaveTimestamp').textContent = `• مسترجع من ${formatTimeShort(dataDraft.savedAt)}`;
@@ -12720,8 +13801,14 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
         id: activeProjectIds.data || undefined,
         type: 'data',
         title: `تحليل بيانات — ${dataSet.headers.slice(0, 2).join(' / ')} (${dataSet.rows.length} صف)`,
-        summary: `${dataSet.rows.length} صف × ${dataSet.headers.length} عمود`,
-        data: { headers: [...dataSet.headers], rows: dataSet.rows.map(r => [...r]) }
+        summary: `${dataSet.rows.length} صف × ${dataSet.headers.length} عمود • ${biState.versions.length} نسخة`,
+        data: {
+          headers: [...dataSet.headers],
+          rows: dataSet.rows.map(r => [...r]),
+          raw: biState.raw,
+          auditLog: biState.auditLog,
+          versions: biState.versions.slice(-6)
+        }
       });
       activeProjectIds.data = proj.id;
       if ($('#dataProjectLabel')) $('#dataProjectLabel').textContent = `${proj.title} (إصدار v${proj.version})`;
@@ -12758,6 +13845,9 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
       activeProjectIds.data = proj.id;
       dataSet.headers = [...proj.data.headers];
       dataSet.rows = (proj.data.rows || []).map(r => [...r]);
+      biState.raw = proj.data.raw?.headers?.length ? proj.data.raw : { headers: [...dataSet.headers], rows: dataSet.rows.map(r => [...r]) };
+      biState.auditLog = Array.isArray(proj.data.auditLog) ? proj.data.auditLog : [];
+      biState.versions = Array.isArray(proj.data.versions) ? proj.data.versions : [];
       renderDataViews(true);
       if ($('#dataProjectLabel')) $('#dataProjectLabel').textContent = `${proj.title} (إصدار v${proj.version})`;
       showView('dat');
@@ -13042,20 +14132,23 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
     };
   }
 
-  // ---- Compute-First Data Analyst Engine (Fixes numCols bug + Real AI Explanation) ----
+  // ---- Compute-First Data Analyst Engine (Full Stats + Outliers + Correlation + Forecast) ----
   function computeDeterministicDataFacts() {
-    const numColIndices = dataSet.headers.map((_, j) => j).filter(isColNumeric);
-    const catColIdx = dataSet.headers.map((_, j) => j).find(j => !isColNumeric(j));
-    const allStats = dataSet.headers.map((h, j) => ({ colIndex: j, header: h, ...computeColStats(j) }));
+    const rows = getFilteredRows().length ? getFilteredRows() : dataSet.rows;
+    const numColIndices = dataSet.headers.map((_, j) => j).filter(j => isColNumeric(j, rows));
+    const catColIdx = dataSet.headers.map((_, j) => j).find(j => !isColNumeric(j, rows) && !isColDate(j, rows));
+    const allStats = dataSet.headers.map((h, j) => ({ colIndex: j, header: h, ...computeColStats(j, rows) }));
     const totalEmpty = allStats.reduce((a, s) => a + s.emptyCount, 0);
-    const duplicates = countDuplicates();
+    const duplicates = countDuplicates(rows);
+    const correlation = computeCorrelationMatrix(rows);
+    const forecast = computeLinearForecast(rows);
 
     const numericDetails = numColIndices.map(idx => {
-      const st = computeColStats(idx);
+      const st = computeColStats(idx, rows);
       let topRowLabel = '', minRowLabel = '';
       if (catColIdx !== undefined) {
         let bestV = -Infinity, worstV = Infinity;
-        dataSet.rows.forEach(r => {
+        rows.forEach(r => {
           const v = parseNumVal(r[idx]);
           if (isNaN(v)) return;
           if (v > bestV) { bestV = v; topRowLabel = r[catColIdx] || ''; }
@@ -13067,21 +14160,31 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
         sum: roundNum(st.sum),
         avg: roundNum(st.avg),
         median: roundNum(st.med),
+        mode: st.mode,
+        stdDev: roundNum(st.stdDev),
+        variance: roundNum(st.variance),
+        q1: roundNum(st.q1),
+        q3: roundNum(st.q3),
+        iqr: roundNum(st.iqr),
         min: roundNum(st.min),
         max: roundNum(st.max),
+        outliers: st.outliers,
         topLabel: topRowLabel,
         minLabel: minRowLabel
       };
     });
 
     return {
-      rowCount: dataSet.rows.length,
+      rowCount: rows.length,
+      totalDatasetRows: dataSet.rows.length,
       colCount: dataSet.headers.length,
       headers: dataSet.headers,
       duplicates,
       totalEmpty,
       categoryColumn: catColIdx !== undefined ? dataSet.headers[catColIdx] : null,
-      numericColumns: numericDetails
+      numericColumns: numericDetails,
+      strongestCorrelation: correlation.strongest,
+      linearForecast: forecast
     };
   }
 
@@ -13089,28 +14192,53 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
     const lowerQ = question.toLowerCase();
     const nums = facts.numericColumns;
 
+    if (/شاذ|تطرف|outlier|anomal/.test(lowerQ)) {
+      const allOuts = nums.flatMap(n => (n.outliers || []).map(o => `• ${n.column} — «${o.label}» (صف ${o.rowIdx}): ${o.value} [Z=${o.z} · ${o.method}]`));
+      return allOuts.length
+        ? `تم رصد ${allOuts.length} قيمة شاذة محسوبة عبر IQR/Z-Score:\n${allOuts.join('\n')}`
+        : 'لا توجد قيم شاذة (Outliers) مرصودة في الأعمدة الرقمية وفق معيار IQR 1.5x و Z-Score > 2.5.';
+    }
+
+    if (/ارتباط|علاق|correl/.test(lowerQ)) {
+      return facts.strongestCorrelation
+        ? `أقوى ارتباط إحصائي محسوب (معامل بيرسون) هو بين «${facts.strongestCorrelation.colA}» و«${facts.strongestCorrelation.colB}» بقيمة r = ${facts.strongestCorrelation.r}.`
+        : 'يلزم عمودان رقميان على الأقل لحساب معامل الارتباط.';
+    }
+
+    if (/توقع|تنبؤ|اتجاه|forecast|trend/.test(lowerQ)) {
+      const fc = facts.linearForecast;
+      if (!fc) return 'يلزم 3 صفوف رقمية على الأقل لحساب الاتجاه والتنبؤ الخطي.';
+      return `تحليل الاتجاه الخطي (OLS) لعمود «${fc.column}»:\n• الاتجاه: ${fc.direction} (ميل = ${fc.slope} لكل فترة | R² = ${fc.r2})\n• التوقعات المحسوبة:\n` +
+        fc.forecasts.map(f => `  - الفترة #${f.period}: ${f.predicted}`).join('\n');
+    }
+
     if (lowerQ.includes('أعلى') || lowerQ.includes('اكبر') || lowerQ.includes('أكبر') || lowerQ.includes('highest') || lowerQ.includes('max')) {
       if (!nums.length) return 'لا توجد أعمدة رقمية في الجدول لاحتساب أعلى قيمة.';
       const target = nums.find(n => lowerQ.includes(n.column.toLowerCase())) || [...nums].sort((a, b) => b.max - a.max)[0];
-      return `أعلى قيمة محسوبة في عمود «${target.column}» هي ${target.max}${target.topLabel ? ` (لـ «${target.topLabel}»)` : ''}.\nالمتوسط العام للعمود: ${target.avg} | الإجمالي: ${target.sum}.`;
+      return `أعلى قيمة محسوبة في عمود «${target.column}» هي ${target.max}${target.topLabel ? ` (لـ «${target.topLabel}»)` : ''}.\nالمتوسط: ${target.avg} | الوسيط: ${target.median} | الانحراف المعياري: ${target.stdDev} | الإجمالي: ${target.sum}.`;
     }
 
     if (lowerQ.includes('أقل') || lowerQ.includes('اصغر') || lowerQ.includes('أصغر') || lowerQ.includes('lowest') || lowerQ.includes('min')) {
       if (!nums.length) return 'لا توجد أعمدة رقمية في الجدول لاحتساب أقل قيمة.';
       const target = nums.find(n => lowerQ.includes(n.column.toLowerCase())) || [...nums].sort((a, b) => a.min - b.min)[0];
-      return `أدنى قيمة محسوبة في عمود «${target.column}» هي ${target.min}${target.minLabel ? ` (لـ «${target.minLabel}»)` : ''}.\nالمتوسط العام للعمود: ${target.avg} | الوسيط: ${target.median}.`;
+      return `أدنى قيمة محسوبة في عمود «${target.column}» هي ${target.min}${target.minLabel ? ` (لـ «${target.minLabel}»)` : ''}.\nالمتوسط: ${target.avg} | الوسيط: ${target.median} | الانحراف المعياري: ${target.stdDev}.`;
     }
 
     const lines = [
-      `الملخص الإحصائي المحسوب رياضياً من البيانات:`,
-      `• إجمالي الصفوف: ${facts.rowCount} صف | الأعمدة: ${facts.colCount} عمود`,
-      `• الصفوف المكررة: ${facts.duplicates} | الخانات الفارغة: ${facts.totalEmpty}`
+      `الملخص الإحصائي التنفيذي المحسوب رياضياً من البيانات:`,
+      `• الصفوف: ${facts.rowCount} صف | الأعمدة: ${facts.colCount} عمود | المكرر: ${facts.duplicates} | الفراغات: ${facts.totalEmpty}`
     ];
     if (nums.length) {
       lines.push('', 'الأعمدة الرقمية (قيم محسوبة بدقة):');
       nums.forEach(n => {
-        lines.push(`• ${n.column}: الإجمالي = ${n.sum} | المتوسط = ${n.avg} | الوسيط = ${n.median} | الأعلى = ${n.max}${n.topLabel ? ' (' + n.topLabel + ')' : ''} | الأدنى = ${n.min}${n.minLabel ? ' (' + n.minLabel + ')' : ''}`);
+        lines.push(`• ${n.column}: الإجمالي=${n.sum} | المتوسط=${n.avg} | الوسيط=${n.median} | الانحراف=${n.stdDev} | Q1/Q3=${n.q1}/${n.q3} | شاذة=${n.outliers.length}`);
       });
+    }
+    if (facts.strongestCorrelation) {
+      lines.push('', `• أقوى ارتباط (Pearson): ${facts.strongestCorrelation.colA} ↔ ${facts.strongestCorrelation.colB} (r = ${facts.strongestCorrelation.r})`);
+    }
+    if (facts.linearForecast) {
+      lines.push(`• الاتجاه والتنبؤ (${facts.linearForecast.column}): ${facts.linearForecast.direction} | التوقع القادم = ${facts.linearForecast.forecasts[0].predicted} (R² = ${facts.linearForecast.r2})`);
     }
     return lines.join('\n');
   }
@@ -13174,23 +14302,47 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
 
   // Quick CAD Architectural Presets are wired inside Section 7 via data-cad-preset-key
 
-  // Quick Sample Data Loader for Data Analyst Workspace
+  // Quick Sample Data Loaders (12-Month BI Dataset + Messy Dataset for Cleaning & Outlier Tests)
   if ($('#dsample')) {
     $('#dsample').onclick = () => {
       const sampleCsv = [
-        'القسم,المبيعات الشهرية,التكلفة التشغيلية,عدد المشاريع,تقييم رضا العملاء',
-        'تصميم الهويات البصرية,48500,18200,14,96%',
-        'المخططات الهندسية CAD,64000,24500,9,94%',
-        'تطوير واجهات UI/UX,53200,19800,11,98%',
-        'تحليل البيانات والتقارير,41800,15400,12,92%',
-        'حملات السوشيال ميديا,36900,14100,19,91%',
-        'تغليف المنتجات Packaging,57400,22300,13,95%'
+        'التاريخ,القسم,المنطقة,الإيرادات,التكلفة,الربح الصافي,عدد الطلبات,التقييم',
+        '2025-01-15,تصميم الهويات,القاهرة,48000,18500,29500,14,96',
+        '2025-02-15,مخططات CAD,الرياض,54000,21000,33000,16,95',
+        '2025-03-15,تحليل البيانات,دبي,51500,19200,32300,15,94',
+        '2025-04-15,تصميم الهويات,جدة,59000,22400,36600,18,97',
+        '2025-05-15,مخططات CAD,القاهرة,63500,24000,39500,19,95',
+        '2025-06-15,تطوير واجهات,الرياض,61000,23100,37900,17,98',
+        '2025-07-15,تحليل البيانات,دبي,68200,25500,42700,21,96',
+        '2025-08-15,تصميم الهويات,القاهرة,72000,26800,45200,22,97',
+        '2025-09-15,مخططات CAD,جدة,75500,27900,47600,24,95',
+        '2025-10-15,تطوير واجهات,الرياض,79000,29100,49900,25,98',
+        '2025-11-15,تحليل البيانات,دبي,84500,30500,54000,27,97',
+        '2025-12-15,مخططات CAD,القاهرة,92000,33000,59000,30,99'
       ].join('\n');
-      const dp = $('#dp');
-      if (dp) dp.value = sampleCsv;
-      const dg = $('#dg');
-      if (dg) dg.click();
-      showToast('تم تحميل البيانات النموذجية وتحليلها بنجاح');
+      if ($('#dp')) $('#dp').value = sampleCsv;
+      setDataSet(parseCSV(sampleCsv), 'بيانات BI نموذجية (12 شهراً)');
+      showToast('تم تحميل بيانات BI النموذجية وتحليلها بالكامل');
+    };
+  }
+
+  if ($('#dsampleMessy')) {
+    $('#dsampleMessy').onclick = () => {
+      const messyCsv = [
+        'التاريخ,القسم,الإيرادات,التكلفة,عدد المشاريع',
+        '15/01/2025,  تصميم الهويات  ,48500 EGP,18200,14',
+        '15/01/2025,  تصميم الهويات  ,48500 EGP,18200,14',
+        '2025/02/10,مخططات CAD,٥٢٠٠٠,20500,15',
+        '2025-03-12,تحليل البيانات,,16400,12',
+        '2025-04-18,تطوير واجهات,55000$,21000,16',
+        '2025-05-20,مخططات CAD,58000,22000,17',
+        '2025-06-22,تصميم الهويات,51000,19500,15',
+        '2025-07-25,  ,53000,20100,14',
+        '2025-08-28,تحليل البيانات,295000,24000,18'
+      ].join('\n');
+      if ($('#dp')) $('#dp').value = messyCsv;
+      setDataSet(parseCSV(messyCsv), 'بيانات غير نظيفة (لاختبار التنظيف والشذوذ)');
+      showToast('تم تحميل بيانات غير نظيفة تحتوي مكرر وفراغات وأرقام عربية وقيمة شاذة (295,000)');
     };
   }
 
@@ -14457,6 +15609,14 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
     buildTaglineRevealWords(dict.tagline_copy);
 
     if ($('#langToggleBtn')) $('#langToggleBtn').textContent = target === 'en' ? 'AR' : 'EN';
+    const hAiTxt = $('#headerAiStatusText');
+    if (hAiTxt) {
+      const st = hAiTxt.dataset.aiState || 'local';
+      const map = target === 'en'
+        ? { connected: 'Live', local: 'Local', warn: 'Local', error: 'Offline' }
+        : { connected: 'متصل', local: 'محلي', warn: 'محلي', error: 'غير متصل' };
+      hAiTxt.textContent = map[st] || (target === 'en' ? 'Local' : 'محلي');
+    }
     const arrowClass = target === 'en' ? 'ph ph-arrow-right' : 'ph ph-arrow-left';
     if ($('#heroCtaArrow')) $('#heroCtaArrow').className = arrowClass;
     $$('[data-dir-arrow]').forEach(ic => { ic.className = arrowClass; });
@@ -14515,6 +15675,23 @@ Generate 4 diverse cards across Behance, Dribbble, Pinterest, and Freepik.`;
       redo: redoCad,
       engine3D: CAD3DEngine,
       renderAll: renderAllCadViews
+    },
+    BI: {
+      getDataSet: () => dataSet,
+      getState: () => biState,
+      setDataSet,
+      computeColStats,
+      computeCorrelationMatrix,
+      computeLinearForecast,
+      computeCleaningPlan,
+      executeSqlQuery,
+      generateSqlSchema,
+      generatePowerBiDax,
+      generatePowerQueryM,
+      exportFormattedExcelWorkbook,
+      saveDataSnapshot,
+      compareDataVersions,
+      renderDataChart
     }
   };
 
