@@ -1,0 +1,22 @@
+name = "pixora-ai-proxy"
+main = "cloudflare-worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+DEFAULT_PROVIDER = "gemini"
+# Replace with your actual deployed site domain(s). Use "*" ONLY for local testing, never in production.
+ALLOWED_ORIGINS = "https://pixora.workspace,https://www.pixora.workspace"
+# Fallback RPM used only when the Cloudflare Rate Limiting binding below is not available (e.g. local dev / Netlify)
+RATE_LIMIT_RPM = "30"
+
+# Official Cloudflare Workers Rate Limiting Binding (distributed at the edge)
+# Adjust namespace_id (unique positive integer per account) and limit/period as needed.
+[[ratelimits]]
+name = "PIXORA_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+# Set secrets via Wrangler CLI (never commit API keys to source control):
+#   wrangler secret put GEMINI_API_KEY
+#   wrangler secret put OPENAI_API_KEY
+#   wrangler secret put OPENROUTER_API_KEY

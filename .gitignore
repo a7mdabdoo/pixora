@@ -1,0 +1,4 @@
+﻿index.phase*.html
+*.backup.html
+.DS_Store
+Thumbs.db
